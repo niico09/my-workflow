@@ -1,4 +1,4 @@
-# my-flow-work
+# my-workflow
 
 My workflow configuration, kept in one place: the tools, settings and notes that shape how
 I work with coding agents. Each top-level folder is one piece.
