@@ -1,0 +1,394 @@
+# herdr-kit
+
+Tooling around [herdr](https://herdr.dev) flows: bootstrap a parent workspace of repos,
+plan a task graph with an LLM, orchestrate parallel `herdr-flow` worktree flows, and verify
+the result end to end. It grows out of the single-file `herdr-flow` script, migrated here
+behind characterization tests (see `legacy/`).
+
+## Architecture
+
+Screaming + hexagonal: one package per feature, each with a pure `domain` and an
+`application` layer; ports in `shared/ports`, implementations in `adapters`, wiring only
+in `cli`. `import-linter` enforces these rules (`pyproject.toml`).
+
+```text
+src/herdr_kit/
+├── workspace/       # classify repos under a parent dir, cache context  (domain/, application/)
+├── planning/        # intent -> validated task DAG via an LLM planner   (domain/, application/)
+├── orchestration/   # schedule and dispatch tasks as parallel flows     (domain/, application/)
+├── flow/            # findings relay with a hard round cap (herdr-flow) (domain/, application/)
+├── verification/    # E2E on an integration worktree, evidence          (domain/, application/)
+├── shared/ports/    # abstract ports the features depend on
+├── adapters/        # herdr, git, gh, LLM CLIs, filesystem implementations
+└── cli/             # composition root: entry points wire adapters into use cases
+legacy/              # frozen herdr-flow script: the behavioral reference
+tests/characterization/  # freezes legacy behavior (golden files in golden/)
+```
+
+## herdr-flow additions
+
+The packaged `herdr-flow` behaves like the legacy script (the characterization suite
+runs against both) and adds:
+
+- `herdr-flow arm <key> --task-file task.md`: stores the Markdown task in the flow state
+  (`<state>/<key>/task.md`). The watcher's first message to the developer is the flow
+  contract followed by the task, sent once; without `--task-file` the message is the
+  legacy contract. Re-arming replaces (or clears) the stored task.
+- `herdr-flow wait <key> --until pr|approved|capped [--timeout S] [--poll S] [--json]`:
+  blocks until the flow has a PR (`pr_url` known, no delivery pending), is approved
+  (every gate passed the processed diff, inbox empty) or is capped (the final round was
+  reviewed and still has findings: `round >= max_rounds`, `reviewed_round >= round`,
+  inbox not empty; a drain to the final round that is still prompting the developer is
+  not capped yet). It only reads the flow state. The packaged watcher records
+  `reviewed_round` after every finished review, not only on approval. Exit codes: `0` reached, `3`
+  capped while waiting for `pr`/`approved`, `7` timeout, `1` usage/config error
+  (all codes live in `herdr_kit.cli.exit_codes`). `--json` prints one object:
+  `{"key", "until", "state": "reached|capped|timeout", "pr_url"?, "round", "elapsed_s"}`.
+  `--timeout 0` checks once without waiting (herdr-orq polls flows this way).
+- `herdr-flow arm <key> --agent-suffix <s>`: the flow's agents are `<worker>-<s>` and
+  `<gate>-<s>` instead of names built from the branch, so a long descriptive branch
+  never hits herdr's 32-character agent-name limit. `<s>` is `[a-z0-9]+` and must keep
+  every name within the limit. The suffix is stored in `<state>/<key>/agent_suffix`
+  before any agent starts, and every later command for that key (status, drain,
+  review, verdict, gate and the pre-commit hook, wait, watch, down, post) resolves the
+  same names; re-arming without the option keeps it. A suffix that another live flow
+  of the same repo already uses is refused. Without the option nothing changes.
+- `herdr-flow arm` refusing because the flow's agents are alive ("flow already armed",
+  nothing applied) exits `12` instead of `1` (the message is unchanged), so callers
+  tell it apart without reading stderr. The legacy script still exits `1`.
+
+## herdr-init
+
+`herdr-init [PATH=.] [--dry-run] [--force] [--no-llm] [--register] [--config PATH]` profiles the git repos directly
+under a parent directory and caches what agents would otherwise re-explore:
+
+- `PATH/.herdr/manifest.json`: per repo its kinds (backend, frontend, e2e, qa,
+  library, infra, unknown; several are possible), the evidence behind them, stack,
+  dev/test/e2e commands, branch, base branch and head sha; for a `qa` harness (a
+  `scripts/client-up.sh` or `manifests/*.json` together with `agents/qa-tester.md` or
+  `templates/findings.md`) also a `qa` object with its client manifests and up
+  script; plus an index of the parent's own
+  top-level files with a category and a short summary, and one `folder` entry per
+  non-repo folder (e.g. a static site) summarized from a bounded bundle: its file
+  listing, up to three small prose files and the names in a `package.json`. Files
+  inside such folders are not indexed one by one.
+- `PATH/.herdr/context/<repo>.md`: a context digest per repo, written by Claude
+  (`claude -p --model opus`, read-only tools) with `pi` as a sticky fallback once
+  Claude reports a quota or rate limit. `--no-llm` writes deterministic digests.
+
+When `PATH` is itself a git work tree, `.herdr/` is appended once to its local
+exclude file (`git rev-parse --git-path info/exclude`), never to `.gitignore`, and the
+output says so. `--dry-run` leaves it untouched.
+
+Classification is rule-based on the committed tree (`git ls-tree`); the LLM only
+refines repos no rule recognizes. Re-runs regenerate a repo only when its head sha or
+signals change (or its digest is missing) and a document only when its content hash
+changes (a folder only when its listing or bundle files change); `--force` regenerates everything and `--dry-run` prints the plan without
+writing or calling an LLM. Exit codes: `0` done, `8` done but some LLM steps fell back
+to deterministic output (listed as warnings), `1` usage error.
+
+`--register [--config PATH]` (default `~/.config/herdr/flow.json`, the same file
+herdr-flow reads) adds the parent under `parents` (`path`, `repos`, and `back`/`front`
+when exactly one repo has that side) and each new repo under `repos` with key = slug of
+its folder, worker `<key>-1`, gates `<key>-qa`/`<key>-review`, `path`, `parent` and
+`side`. It only adds: existing keys and values are never changed or removed, a repo
+already configured under another key (same `path`) only gains missing fields, and a
+repo whose key or agent names clash is skipped and reported. Only development repos
+(backend or frontend) are registered: QA harnesses, e2e-only, library, infra and
+unknown repos stay in the manifest but are skipped with a reason
+(`skipped qa-lab: qa is not a development repo`). The merged document must
+pass herdr-flow's validation, and the previous file is copied to
+`flow.json.bak-<UTC timestamp>` before it is replaced. With `--dry-run` it only prints
+the changes.
+
+Secret-like files (`*.p8`, `*.pem`, `*.key`, `.env*`, `*secret*`, `*credentials*`,
+`id_rsa*`, keystores, database dumps) and binaries are never read, hashed or sent to an
+LLM: they are listed by path only. Digest agents run with those paths denied
+(Claude `Read(...)` deny rules). `pi` cannot deny paths, so once the run has fallen back
+to `pi` it gets no tools: herdr-init hands it a pre-filtered bundle in the prompt instead
+(a tree of the committed files and the heads of README/CLAUDE.md/AGENTS.md,
+`docs/*.md`, manifests and entry points, at most 48 KiB, never secret-like or binary
+files). Symlinks leading outside
+the parent are ignored.
+
+## herdr-orq
+
+`herdr-orq` turns an owner's task into a persisted, resumable run: it plans the work,
+arms one herdr-flow flow per task, waits until every task has an open PR, then
+integrates the PRs locally and verifies them end to end.
+
+- `herdr-orq plan "<task>" [--parent PATH=.] [--ticket KEY-123] [--explore] [--model M]
+  [--pi-model P] [--config PATH] [--json]` creates
+  `PATH/.herdr/runs/<run-id>/` (`<run-id>` = `YYYYMMDD-HHMMSS-<task slug>`) and asks
+  Claude (`claude -p --model opus`, `pi` as a sticky fallback on quota) for a plan: a
+  scope, an optional API contract shared by every task, and a DAG of tasks (repo,
+  branch, dependencies, touched paths, Markdown brief, acceptance criteria). The planner
+  gets the manifest, the context digests and the doc summaries inline and runs without
+  tools; `--explore` lets Claude read the parent read-only (secret-like files denied),
+  and is ignored on `pi`, which cannot deny paths.
+- The answer is validated before it is kept: 1 to 12 tasks with unique slug ids,
+  known and acyclic dependencies, only backend/frontend repos of the manifest (never QA
+  or e2e-only), slash-free lowercase branches of at most 60 characters unique per repo,
+  agent suffixes that keep every herdr-flow agent name (`<worker>-<suffix>`,
+  `<gate>-<suffix>`) within herdr's 32-character limit, and tasks of one repo with
+  overlapping `touches` ordered by a dependency. An invalid answer goes back to the
+  planner once with its violations.
+- Each task's agent suffix is `<ticket number><task id without dashes>` (`ACME-123`,
+  `t1` -> `123t1`), or `<run token><task id>` without a ticket (the run token is the
+  run's `HHMMSS`). Without a ticket the plan is validated against a full 6-character
+  token. Keep task ids short; branches stay descriptive.
+- With `--ticket ACME-123` and a `commit_key_prefix` of `ACME` on the repos in
+  herdr-flow's config, every branch is `acme-123-<slug>`; a ticket with another prefix
+  is refused.
+- A run directory holds `state.json` (phase, backend in use, when the fallback
+  activated, last error), `plan.json`, `contract.md`, `tasks/<task-id>.md` (the brief a
+  developer agent will receive) and `events.jsonl` (append-only journal of transitions
+  and backend switches). A switch to `pi` is also announced as a herdr notification
+  (best effort).
+- `herdr-orq run "<task>" [plan options] [--yes] [--max-parallel N] [--poll S=30]
+  [--timeout S]` plans, prints the plan, asks for confirmation on a terminal (`--yes`
+  skips it; without a terminal `--yes` is required), then dispatches and waits:
+  - a task is ready once every task it depends on has an open PR, so a contract-first
+    back and front start together; at most `max_parallel` flows are armed or
+    developing at once (`--max-parallel`, else flow.json `defaults.max_parallel`,
+    else 3);
+  - a task whose ancestor in the same repo has a branch stacks on it (its PR targets
+    that branch, the latest one in dependency order); otherwise it targets the repo's
+    `base_branch` from flow.json, else the manifest's base branch;
+  - each flow is `herdr-flow arm <repo>@<branch> --task-file runs/<id>/tasks/<task>.md
+    --agent-suffix <suffix> --base <base>` (the task file includes the API contract),
+    then polled with `herdr-flow wait --until pr --timeout 0 --json`;
+  - a capped flow (`CAPPED`) or a herdr-flow failure (`FAILED`) is notified through
+    herdr and blocks the tasks that depend on it (`BLOCKED`); independent tasks go on;
+  - a run that ended `failed` because tasks were capped or failed is recoverable: once
+    a human decided on those flows, `herdr-orq resume <run-id>` polls each of them once
+    (`show` prints this hint). A flow with a PR now -> `PR_OPEN`; a capped flow
+    developing again -> `DEVELOPING` (a failed task only recovers with a PR: its arm may
+    never have created a flow); their blocked descendants go back to `PENDING`, the run
+    goes `failed -> waiting` and dispatch, wait and verification continue. When nothing
+    moved the run stays `failed` with the same error (exit `11`). Each re-check is
+    journaled (`repoll` in `events.jsonl`);
+  - the run moves `planned -> dispatching -> waiting -> integrating` once every task
+    has a PR, or to `failed` when nothing is left to do and some PR is missing. Task
+    statuses and every change are persisted each tick (`state.json`, `events.jsonl`).
+  `--trust-repository` arms the flows of repos registered in flow.json with herdr's
+  `--trust-repository` (herdr's Git trust is remembered for the repository, not just
+  the new worktree, so it is opt-in and only for repositories you have verified).
+  herdr-flow is the one installed next to herdr-orq (else on `PATH`). Dispatching
+  needs `HERDR_WORKSPACE_ID` (run it from a herdr pane): each flow's worktree opens as
+  a tab of that workspace.
+- Once every task has an open PR, `run` goes on to verify (`integrating -> verifying
+  -> done|failed`):
+  - **integration**: for every development repo of the parent, a worktree at
+    `runs/<id>/integ/<repo>` on a local `integ/<run-id>` branch from the repo's base
+    (`origin/<base>` after a best-effort fetch, else the local base), with every task of
+    that repo merged `--no-ff` in dependency order (a stacked branch after the one it
+    builds on). A task is merged from the head branch of its recorded PR, read with
+    `gh pr view <url> --json headRefName,baseRefName,state,headRefOid` and fetched with
+    `git fetch origin <head>`: when herdr-flow delivered a large diff as a chain of
+    stacked PRs, the recorded PR is the top of the chain and its head contains every
+    part. Only a task without PR merges its own branch. A PR that cannot be read, or an
+    open PR whose head cannot be fetched, fails the run (never a fallback to the first
+    part). The PR's state is checked before any fetch, since GitHub may have deleted a
+    merged PR's branch: a PR merged into the base is skipped with a note (merge commit or
+    squash alike); one merged into another branch (a lower part of a stack) is skipped
+    only if the base contains its head commit, else it fails the run; a PR closed without
+    being merged fails the run. The report lists, per task, the PR, the ref merged and whether it was a stack
+    top; `herdr-orq show` prints it as `integrated from: <ref> (stack top)`. A repo no
+    task touched gets a worktree detached at its base. A merge conflict is aborted and
+    fails the run: nothing is resolved automatically and nothing is ever pushed. Each worktree then gets its locked dependencies
+    installed wherever it has a lockfile (husky off): `npm ci` for a `package-lock.json`,
+    `pnpm install --frozen-lockfile` for a `pnpm-lock.yaml` (npm when a folder has both).
+  - **stack**: when the parent has a QA harness (`herdr-init` records it), a worktree of
+    it at `runs/<id>/qa` gets its client manifest (`manifests/<client>.json`, the only
+    one or `--qa-client`) pointed at the integration worktrees (only `repos.be.local` and
+    `repos.fe.local` change), then `bash scripts/client-up.sh <client> --keep` runs with
+    `COMPOSE_PROJECT_NAME=herdr-<run-id>` until it prints `stack ready`
+    (`--stack-timeout`, default 900s). A port the manifest declares that is already in
+    use fails the step first (stop the dev stack and verify again). The stack is always
+    torn down (recorded pids killed, `docker compose down -v` of the run's project) and
+    its logs kept. Without a QA harness the stack is skipped.
+  - **E2E** (needs a frontend repo classified `e2e`): before the stack and before any
+    env file exists, the planner writes a short brief from the plan, the API contract,
+    the acceptance criteria and the harness's `agents/qa-tester.md`, and `pi` with full
+    tools, inside a bubblewrap sandbox (see below), writes `tests/<run slug>.e2e.ts` in
+    the front's integration worktree (`--e2e-agent-timeout`, default 2700s). It cannot run
+    the app; it may typecheck and lint. Once the env files are in place and the stack is
+    up, herdr-orq runs `npm run <script> -- tests/<run slug>.e2e.ts --output
+    .e2e/herdr-<run slug> --video=on --trace=on` itself (`--e2e-timeout`, default 1800s),
+    where `<script>` is the front's `package.json` script that runs the agentic runner
+    (`e2e run`): `test:e2e` when it does, else the first such script by name (e.g.
+    `test:e2e:agentic` next to a Playwright `test:e2e`); `pnpm run <script> <args>` in a
+    pnpm front. A front with no such script fails the E2E before any agent runs.
+    the verdict is that exit code, never the agent's claim. A failed run gets exactly one
+    repair round: the env files are removed, the sandboxed agent gets the redacted tail
+    of the runner output (fix selectors and flow, never weaken assertions), the env
+    files go back and the test runs once more. Skipped when the stack failed.
+  - **evidence and report**: `runs/<id>/evidence/` (emptied when a verification starts)
+    keeps copies of the dependency
+    logs, the stack output and logs, the brief, the agent report, the test file, the
+    runner log, its output (traces, screenshots, videos) and the app log;
+    `runs/<id>/report.md` follows the QA harness's findings template (PRs, integration,
+    stack, E2E verdict, evidence index, findings). The owner is notified through herdr.
+    `--comment-prs` (off by default) posts a short summary on each PR with
+    `gh pr comment`. The worktrees and `integ/*` branches are removed unless
+    `--keep-integ`.
+- `herdr-orq verify <run-id>` verifies an integrating run, or verifies a finished
+  (`done` or `failed`) run again when every task has an open PR (after fixing a busy
+  port or a flaky E2E run). It takes the same verification options as `run`.
+- `herdr-orq show <run-id> [--json]` and `herdr-orq list` read runs; `show` prints
+  each task's status, agent suffix, base and PR, the report's path once there is
+  one, and the env files its last verification installed (paths only). `herdr-orq resume <run-id>` re-plans a run whose planning was interrupted or
+  failed (on the backend it fell back to, if any), dispatches a planned, dispatching or
+  waiting run and goes on to verify it (re-arming a task that was being armed is safe:
+  herdr-flow's "already armed" refusal counts as armed), and verifies an integrating or
+  verifying run.
+- `herdr-orq report [run-id | --all | --last N] [--json]` reads the run folders and never
+  writes: final phase, wall and per-phase time, each task's result, plan failures, the
+  Claude→pi fallback, rounds at a cap, verification attempts (first attempt vs E2E repair)
+  and a merge conflict in the last `report.md`. With `--all` / `--last N` it adds rates and
+  means. The journal records plan attempts (`plan_attempts`), each task's correction round
+  (`task_round`), why integration failed (`integration_failed`), the E2E result per attempt
+  (`e2e_result`) and each agent call with the tokens and cost the backend reported
+  (`agent_call`); older journals fall back to inference, and whatever is still unknown prints
+  as `n/d`, never a guess (herdr-flow's `wait --json` gives the round number but not why it
+  was sent; neither recorded stream carries a cost today).
+- `herdr-orq down <run-id> [--cancel] [--dry-run] [--wait SECONDS]` stops a whole
+  orchestration, as `herdr-flow down` stops one flow. `run`, `resume` and `verify`
+  record themselves in `runs/<id>/orq.pid` (pid + process start time, so a reused pid
+  is never mistaken for them; a second process on the same run exits 6). `down` first
+  sends that herdr-orq SIGINT and waits for it to exit (default 60s): it saves the run,
+  stops the QA stack and removes the env files as on Ctrl-C. If it is still alive,
+  nothing else is touched (exit 7). Then every armed task's flow gets `herdr-flow down
+  --keep-state` and developing tasks go back to armed, so `herdr-orq resume` arms them
+  again. `--cancel` resets the flows instead and ends the run as `cancelled` (also from
+  `failed`; a `done` run keeps its phase). `--dry-run` prints the plan as JSON. A flow
+  that fails to close is reported and exits 5; the others still close.
+
+### Secrets during verification
+
+Fresh integration worktrees lack the gitignored env files the stack needs. herdr-orq
+copies only the files the parent allowlists in flow.json:
+
+```json
+"parents": {
+  "acme": {
+    "path": "/home/me/work/acme",
+    "repos": ["acme-be", "acme-fe"],
+    "verification": { "copy_files": ["Acme-be/.env", "Acme-fe/.env"] }
+  }
+}
+```
+
+- Paths are relative to the parent and must sit inside one of its registered backend or
+  frontend repos; absolute paths, `..`, duplicates and any path with `prod` in a name
+  (`.env.prod`, `prod/.env`, any case) are refused before anything runs. Without the
+  key nothing is copied.
+- Each file is copied to the same path in that repo's integration worktree with mode
+  `0600`, never through a symlink (source or target) and never over an existing file.
+  They exist only while the stack runs and the deterministic E2E run needs them: they
+  are removed before the repair round and always at the end (also on a crash or
+  Ctrl-C). Contents never appear in logs, errors or the report; `report.md` and
+  `herdr-orq show` list the paths that were installed.
+- Every value they hold (4 characters or more) is replaced by `***` in the failure
+  output the agent gets, in every text file kept under `runs/<id>/evidence/` (images
+  and videos are left as they are) and in `report.md`, PR comments and notifications.
+  A key that names a secret (`PASSWORD`, `TOKEN`, `KEY`, `AUTH`, `SECRET`, `PIN`, `OTP`,
+  `CODE`...) is masked whatever its value; other keys keep public literals readable
+  (booleans, null words, environment names, loopback hosts, numbers of up to five
+  digits), so JSON evidence stays parseable.
+- The E2E agent never sees them: it runs under bubblewrap (`/usr/bin/bwrap`, required;
+  missing or failing to start fails the step, there is no unsandboxed fallback) with
+  every namespace but the network unshared, `/usr` and `/etc` read-only, a fresh
+  `/proc`, `/dev` and `/tmp`, an empty tmpfs `$HOME`, a cleared environment (only
+  `LANG`, `LC_*`, `TERM`, `TZ`, plus `PI_OFFLINE=1`), read-only pi's install and node,
+  read-only an allowlist of `~/.pi/agent` (launcher, releases, packages, extensions,
+  settings, model catalog, provider login; never sessions or MCP credentials), the
+  front's integration worktree read-only and only its `tests/` folder writable (so not
+  `node_modules`, configs, app code or the worktree's `.git` file). The owner's repos
+  and the rest of `$HOME` are not visible. `HERDR_KIT_SANDBOX_IT=1 uv run pytest -k
+  sandbox` proves the isolation with the real bwrap.
+- Screenshots and videos may show values on screen.
+
+### The test guard
+
+The test the agent writes later runs on the host, unsandboxed, with the env files
+present. So after every agent step (draft and repair), before any env file is
+installed and before anything runs, herdr-orq checks it on the host:
+
+1. **Scope** (git): compared with the integration commit, only
+   `tests/<run slug>.e2e.ts` may be created or modified, as a regular, non-executable
+   file of at most 64 KiB (not a symlink). Anything else (another test or helper,
+   `package.json`, lock files, `e2e.config.ts`, app code, a deletion, a mode change,
+   an ignored file under `tests/`, a moved `HEAD`) is a violation. git runs with hooks
+   and fsmonitor off, only in a folder shaped `<parent>/.herdr/runs/<id>/integ/<repo>`
+   whose `.git` file links back from its git dir.
+2. **Content** (TypeScript AST, `e2e_test_guard.cjs` shipped with herdr-kit and run
+   with `node` and the front worktree's own `typescript`): imports only from `e2e`,
+   `@e2e-dev/*` and relative helpers inside `tests/`; no `import(...)`, `import.meta`
+   or non-literal `require`; no `eval`, `Function`, `.constructor`, string timers; no
+   `process`, `globalThis`, `global`, `Deno`, `Bun`, `module`, `__dirname`,
+   `__filename`, `Buffer`; no `Reflect`, `Proxy`, `__proto__`, prototype or
+   descriptor lookups; no member access with a non-literal key (`obj[key]`); no
+   `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `sendBeacon` (anywhere, also
+   in browser callbacks); every URL in a string (also one assembled from literals or
+   decoded from literal `atob`/`fromCharCode` arguments) must be relative or
+   `http(s)://localhost|127.0.0.1[:port]`; no string literal over 2 KiB and no
+   decoder (`atob`, `btoa`, `fromCharCode`, `fromCodePoint`, `unescape`, `decodeURI*`)
+   on non-literal arguments; a file that does not parse is rejected.
+
+Any finding, and any failure of the guard itself (no `node`, no `typescript` in the
+worktree, a timeout, malformed output), rejects the test: the worktree is reset to the
+integration commit (`reset --hard`, `clean` of untracked files and of ignored files
+under `tests/`; dependencies stay), the verification fails with exit `13`, and nothing
+else runs (no env files, no stack, no E2E run, no further repair round). `report.md`
+gets a **Guard** section (each round's verdict, and rule, file, line and a shortened,
+redacted snippet per finding) and a P1 finding; `herdr-orq show` prints
+`guard: passed|rejected (...)`. The agent's prompts state these rules up front.
+
+The guard is defense in depth, **not a sandbox**. Known bypass classes a static check
+cannot close:
+
+- strings assembled at runtime from variables, arrays, `split`/`reverse`/`join`,
+  regex sources or numbers (URLs and code built that way are invisible to it);
+- code evaluated in the browser from strings (`browser.evaluate('...')`) that builds
+  its target the same way, and browser navigation or resources pointed at such URLs
+  (the browser has network access);
+- capabilities of the allowed packages themselves (`e2e`, `@e2e-dev/*`), for example
+  an API that issues HTTP requests or reads files, and existing helpers under
+  `tests/` that use Node APIs;
+- reflection or global access the rules do not name (new runtime APIs);
+- the app under test and its configuration, which run from the integration worktree
+  by design.
+
+The remaining protection against these is that the agent never sees env values and
+the integration worktree is throwaway; a network allowlist for the host-side E2E run
+would be the next layer.
+
+Requires `PATH/.herdr/manifest.json` (run `herdr-init` first; herdr-orq never runs it).
+Exit codes: `0` done, `1` usage/config error (missing manifest, bad ticket, unknown
+run, no herdr workspace, a development repo without base branch, ambiguous QA client),
+`7` dispatch timeout, `9` plan still invalid after the repair round, `10` LLM backend
+failure, `11` a task was capped or failed, `13` verification failed (merge conflict, a
+PR head that cannot be integrated, QA stack, test guard, E2E; see `report.md`), `130` interrupted. After `7`, `9`, `10` or `130` the
+run is kept and `herdr-orq resume <run-id>` continues it; after `11`, `herdr-orq resume
+<run-id>` re-checks the capped/failed flows once a human decided on them; after `13`,
+`herdr-orq verify <run-id>` verifies it again.
+
+## Development
+
+```sh
+uv sync                         # environment (Python 3.14)
+uv run ruff check .             # lint
+uv run ruff format --check .    # formatting
+uv run pyright                  # strict type check of src/
+uv run lint-imports             # architecture contracts
+uv run pytest -q                # tests (characterization runs against both implementations)
+HERDR_FLOW_IMPL=package uv run pytest tests/characterization    # only the migrated entry point
+HERDR_FLOW_IMPL=snapshot uv run pytest tests/characterization   # only legacy/herdr_flow.py
+UPDATE_GOLDEN=1 uv run pytest tests/characterization   # rewrite golden files, then review the diff
+```
+
+The characterization suite never touches real state: it points `--config`, `--state-dir`,
+`HOME` and the XDG dirs into a temp dir, and shadows `herdr`, `herdr-layout`, `gh`,
+`systemd-run` and `systemctl` with a recording fake on `PATH`.

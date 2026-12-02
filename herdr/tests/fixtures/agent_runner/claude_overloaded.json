@@ -1,0 +1,10 @@
+{
+  "_fixture": "SYNTHETIC: Anthropic API 529 overloaded_error surfaced in the result envelope; transient, not a quota",
+  "api_error_status": 529,
+  "is_error": true,
+  "num_turns": 1,
+  "result": "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+  "subtype": "success",
+  "type": "result",
+  "usage": {"input_tokens": 0, "output_tokens": 0}
+}

@@ -1,0 +1,13 @@
+{"cwd": "/sanitized", "id": "00000000-0000-0000-0000-000000000000", "timestamp": "2026-11-26T00:00:00.000Z", "type": "session", "version": 3}
+{"type": "agent_start"}
+{"type": "turn_start"}
+{"message": {"content": [{"text": "Reply with the single word ok", "type": "text"}], "role": "user", "timestamp": 1795733889517}, "type": "message_start"}
+{"message": {"content": [{"text": "Reply with the single word ok", "type": "text"}], "role": "user", "timestamp": 1795733889517}, "type": "message_end"}
+{"message": {"api": "openai-completions", "content": [], "model": "deepseek-v4.1-flash", "provider": "opencode-go", "role": "assistant", "stopReason": "pending", "timestamp": 1795733889534, "usage": {"cacheRead": 0, "cacheWrite": 0, "input": 0, "output": 0, "totalTokens": 0}}, "type": "message_start"}
+{"assistantMessageEvent": {"contentIndex": 0, "type": "text_start"}, "type": "message_update"}
+{"assistantMessageEvent": {"contentIndex": 0, "delta": "ok", "type": "text_delta"}, "type": "message_update"}
+{"assistantMessageEvent": {"content": "ok", "contentIndex": 0, "type": "text_end"}, "type": "message_update"}
+{"message": {"api": "openai-completions", "content": [{"text": "ok", "type": "text"}], "durationMs": 2011, "model": "deepseek-v4.1-flash", "provider": "opencode-go", "rawStopReason": "stop", "role": "assistant", "stopReason": "stop", "thinkingLevel": "max", "timestamp": 1795733889534, "usage": {"cacheRead": 0, "cacheWrite": 0, "input": 40189, "output": 3, "reasoning": 0, "totalTokens": 40192}}, "type": "message_end"}
+{"message": {"api": "openai-completions", "content": [{"text": "ok", "type": "text"}], "durationMs": 2011, "model": "deepseek-v4.1-flash", "provider": "opencode-go", "rawStopReason": "stop", "role": "assistant", "stopReason": "stop", "thinkingLevel": "max", "timestamp": 1795733889534, "usage": {"cacheRead": 0, "cacheWrite": 0, "input": 40189, "output": 3, "reasoning": 0, "totalTokens": 40192}}, "toolResults": [], "type": "turn_end"}
+{"messages": [{"content": [{"text": "Reply with the single word ok", "type": "text"}], "role": "user", "timestamp": 1795733889517}, {"api": "openai-completions", "content": [{"text": "ok", "type": "text"}], "durationMs": 2011, "model": "deepseek-v4.1-flash", "provider": "opencode-go", "rawStopReason": "stop", "role": "assistant", "stopReason": "stop", "thinkingLevel": "max", "timestamp": 1795733889534, "usage": {"cacheRead": 0, "cacheWrite": 0, "input": 40189, "output": 3, "reasoning": 0, "totalTokens": 40192}}], "type": "agent_end", "willRetry": false}
+{"aborted": false, "type": "agent_settled"}

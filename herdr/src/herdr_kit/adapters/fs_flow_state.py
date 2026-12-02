@@ -1,0 +1,172 @@
+"""Flow state on the filesystem: one directory per flow key.
+
+Layout under the state root (default ``$XDG_STATE_HOME/herdr/flow``)::
+
+    <key>/round            correction rounds sent ("N\\n")
+    <key>/reviewed_round   last round the gates reviewed (-1 = never)
+    <key>/inbox/*.md       pending findings
+    <key>/archive/         drained, reset and issue-routed findings
+    <key>/verdicts/<role>.<diff_hash>   "pass" | "fail"
+    <key>/processed_hash   last diff the review cycle finished with
+    <key>/cwd, branch, base_branch, pr_url, awaiting_pr, contract_sent, issues
+    <key>/task.md          task text given to ``arm --task-file``
+    <key>/agent_suffix     suffix given to ``arm --agent-suffix`` ("s\\n")
+    <key>/lock, cycle.lock, watch.log, index-cache/
+
+The key is used verbatim as a relative path, so a key with ``/`` nests directories
+(a documented legacy quirk).
+"""
+
+from __future__ import annotations
+
+import fcntl
+from typing import TYPE_CHECKING
+
+from herdr_kit.flow.domain.errors import CorruptStateError
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from typing import TextIO
+
+
+def _read_stripped(path: Path) -> str | None:
+    """File content stripped, ``None`` when the file is missing or blank."""
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8").strip() or None
+
+
+class FilesystemFlowState:
+    """State of one flow key; implements :class:`~herdr_kit.shared.ports.flow_state.FlowState`."""
+
+    def __init__(self, root: Path, name: str) -> None:
+        self.root = root / name
+        self.inbox = self.root / "inbox"
+        self.archive = self.root / "archive"
+        self.round_file = self.root / "round"
+        self.reviewed_file = self.root / "reviewed_round"
+        self.lock_file = self.root / "lock"
+        self.cwd_file = self.root / "cwd"
+        self.verdict_dir = self.root / "verdicts"
+        self.cycle_lock_file = self.root / "cycle.lock"
+        self.watch_log = self.root / "watch.log"
+        self.processed_file = self.root / "processed_hash"
+        self.contract_file = self.root / "contract_sent"
+        self.pr_file = self.root / "pr_url"
+        self.base_file = self.root / "base_branch"
+        self.branch_file = self.root / "branch"
+        self.issues_file = self.root / "issues"
+        self.awaiting_file = self.root / "awaiting_pr"
+        self.task_file = self.root / "task.md"
+        self.agent_suffix_file = self.root / "agent_suffix"
+
+    def ensure(self) -> None:
+        self.inbox.mkdir(parents=True, exist_ok=True)
+
+    # -- rounds ------------------------------------------------------------- #
+
+    def _int(self, path: Path, missing: int) -> int:
+        if not path.exists():
+            return missing
+        try:
+            return int(path.read_text(encoding="utf-8").strip())
+        except ValueError as exc:
+            raise CorruptStateError(f"{path}: not an integer") from exc
+
+    def round(self) -> int:
+        return self._int(self.round_file, 0)
+
+    def set_round(self, value: int) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.round_file.write_text(f"{value}\n", encoding="utf-8")
+
+    def reviewed_round(self) -> int:
+        # -1 means "never reviewed". Round 0 is a real, reviewable state: it is the
+        # work the worker produced before any correction round happened.
+        return self._int(self.reviewed_file, -1)
+
+    def set_reviewed_round(self, value: int) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.reviewed_file.write_text(f"{value}\n", encoding="utf-8")
+
+    # -- inbox and review --------------------------------------------------- #
+
+    def pending(self) -> list[Path]:
+        if not self.inbox.is_dir():
+            return []
+        return sorted(path for path in self.inbox.glob("*.md") if path.is_file())
+
+    def pending_count(self) -> int:
+        return len(self.pending())
+
+    def processed_hash(self) -> str | None:
+        return _read_stripped(self.processed_file)
+
+    def verdict(self, role: str, diff_hash: str) -> str | None:
+        path = self.verdict_dir / f"{role}.{diff_hash}"
+        return path.read_text(encoding="utf-8").strip() if path.exists() else None
+
+    # -- delivery ----------------------------------------------------------- #
+
+    def pr_url(self) -> str | None:
+        return _read_stripped(self.pr_file)
+
+    def awaiting_pr(self) -> bool:
+        return self.awaiting_file.exists()
+
+    # -- onboarding --------------------------------------------------------- #
+
+    def task(self) -> str | None:
+        return _read_stripped(self.task_file)
+
+    def save_task(self, text: str | None) -> None:
+        if text is None:
+            self.task_file.unlink(missing_ok=True)
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.task_file.write_text(text, encoding="utf-8")
+
+    def contract_sent(self) -> bool:
+        return self.contract_file.exists()
+
+    def mark_contract_sent(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.contract_file.write_text("1\n", encoding="utf-8")
+
+    # -- naming ------------------------------------------------------------ #
+
+    def agent_suffix(self) -> str | None:
+        return _read_stripped(self.agent_suffix_file)
+
+    def save_agent_suffix(self, suffix: str | None) -> None:
+        if suffix is None:
+            self.agent_suffix_file.unlink(missing_ok=True)
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.agent_suffix_file.write_text(f"{suffix}\n", encoding="utf-8")
+
+    # -- locks -------------------------------------------------------------- #
+
+    def lock(self) -> TextIO | None:
+        return self.lock_on(self.lock_file)
+
+    def lock_on(self, path: Path) -> TextIO | None:
+        """An exclusive non-blocking lock on ``path``; ``None`` when another holds it."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        return handle
+
+
+class FilesystemFlowStore:
+    """:class:`~herdr_kit.shared.ports.flow_state.FlowStateStore` rooted at one directory."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    def for_key(self, key: str) -> FilesystemFlowState:
+        return FilesystemFlowState(self._root, key)

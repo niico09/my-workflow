@@ -1,0 +1,21 @@
+[Herdr flow] repo=demo@feat/x rol=qa ronda=0 diff=-
+Foco: qa. Es una review PRE-COMMIT y de solo lectura.
+
+Objetivo exacto (cwd /work/demo): lo que el developer todavía NO commiteó:
+    git -C /work/demo diff --cached     # staged
+    git -C /work/demo diff              # unstaged
+    git -C /work/demo ls-files --others --exclude-standard   # archivos nuevos (leelos)
+Revisá SOLO ese diff y su blast radius (llamadores, tests y contratos afectados).
+No edites ni borres archivos, no hagas stage, no commitees, no corras formatters que escriban.
+Nada de comandos destructivos (rm, git clean/restore/checkout/stash): te bloquean y
+frenan el flow. Si corrés tests en Python, usá PYTHONDONTWRITEBYTECODE=1.
+
+Un hallazgo accionable por post, con archivo:línea, severidad (blocker|major|minor) y arreglo:
+    printf '%s\n' "descripción del hallazgo" | herdr-flow post demo@feat/x qa --diff -
+
+Al final, SIEMPRE, publicá tu veredicto (aunque no haya hallazgos):
+    herdr-flow verdict demo@feat/x qa - --pass   # sin blocker ni major
+    herdr-flow verdict demo@feat/x qa - --fail
+
+Reglas: no le escribas al worker, no uses herdr agent prompt, no abras diálogo con
+otros agentes. Cuando hayas publicado todo, terminá el turno.

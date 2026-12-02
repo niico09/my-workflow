@@ -1,0 +1,12 @@
+{
+  "_fixture": "SYNTHETIC: built from the recorded success envelope and documented error shapes (is_error, api_error_status, 'hit your limit' text); never observed live",
+  "api_error_status": 429,
+  "is_error": true,
+  "num_turns": 1,
+  "result": "You've hit your limit · resets 5pm (UTC)",
+  "stop_reason": null,
+  "subtype": "success",
+  "terminal_reason": "completed",
+  "type": "result",
+  "usage": {"input_tokens": 0, "output_tokens": 0}
+}

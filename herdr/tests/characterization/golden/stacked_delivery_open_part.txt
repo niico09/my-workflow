@@ -1,0 +1,12 @@
+[Herdr flow] qa y review aprobaron el diff 0123456789abcdef, pero tiene 401 líneas cambiadas (umbral 400). Entregalo como stacked PRs (~2 partes de ≤400 líneas) para que la review humana sea chica. `herdr-flow gate` da 0.
+Reglas del corte:
+- Partí por cohesión, no por cantidad: cada parte es un cambio entendible solo, ordenadas por dependencia (modelo/dominio → servicios → API/UI → tests que faltan), con sus tests en la misma parte que el código que prueban.
+- NO toques el working tree: nada de `git stash`, `git checkout -- <file>`, `git reset --hard` ni editar archivos. El gate aprobó este árbol exacto: si cambia, el commit se bloquea. Solo elegí qué stagear (`git add <paths>` o `git add -p`).
+- Commits: MSG. NUNCA --no-verify. Push sin force (nunca --force ni --force-with-lease).
+1. Parte 1 en `feat/x-part2`: stageá su subset, `git commit`, `git push -u origin HEAD:feat/x-part2`, y el PR de `feat/x-part2` ya existe (https://example.invalid/pr/7): con el push alcanza, no abras otro.
+2. Parte 2: `git switch -c feat/x-part3` (lleva el working tree), stageá, commit, `git push -u origin HEAD:feat/x-part3`, `gh pr create --base feat/x-part2 --head feat/x-part3 --title "<título> (2/N)" --body-file <archivo>`.
+3. Cada parte siguiente igual, sobre la anterior: `feat/x-part4` con `--base feat/x-part3 --head feat/x-part4`, y así.
+4. Al final `git status` tiene que quedar limpio y quedate en la rama de la última parte (herdr-flow sigue esa rama para las próximas rondas).
+Body de cada PR: resumen de la parte, 'Stack i/N' con el link al PR anterior, y una sección 'Review herdr-flow' con qa=pass, review=pass sobre el diff 0123456789abcdef (más los hallazgos menores si te los pasé). Después editá el body del PR 1 con la lista completa del stack y el orden de merge.
+5. NO mergees ningún PR: los mergea un humano, de abajo hacia arriba.
+Al final respondé solo con las URLs de los PRs en orden y terminá el turno.

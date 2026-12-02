@@ -1,0 +1,4 @@
+{"_fixture": "SYNTHETIC: pi assistant message with stopReason error and a provider 429 errorMessage; never observed live", "type": "session", "version": 3, "id": "00000000-0000-0000-0000-000000000000", "cwd": "/sanitized"}
+{"type": "agent_start"}
+{"message": {"content": [], "model": "deepseek-v4.1-flash", "provider": "opencode-go", "role": "assistant", "stopReason": "error", "errorMessage": "429 Too Many Requests: rate limit exceeded for this key", "usage": {"input": 0, "output": 0}}, "type": "message_end"}
+{"aborted": false, "type": "agent_settled"}

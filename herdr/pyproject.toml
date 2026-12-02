@@ -1,0 +1,195 @@
+[project]
+name = "herdr-kit"
+version = "0.1.0"
+description = "Workspace bootstrap, planning, orchestration and review relay for herdr flows."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = ["pydantic>=2.11"]
+
+[project.scripts]
+herdr-flow = "herdr_kit.cli.flow:main"
+herdr-init = "herdr_kit.cli.init:main"
+herdr-orq = "herdr_kit.cli.orq:main"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.130",
+    "import-linter>=2.3",
+    "pyright>=1.1.400",
+    "pytest>=8.4",
+    "pytest-cov>=6.1",
+    "ruff>=0.12",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "herdr_kit"
+
+# --------------------------------------------------------------------------- #
+# ruff
+# --------------------------------------------------------------------------- #
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+# legacy/ is the frozen behavioral reference: it is never reformatted or linted.
+extend-exclude = ["legacy"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PL", "N", "ANN",
+    "PT", "PTH", "S", "C4", "RET", "ARG", "TID", "TC", "ERA", "BLE",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",    # assert is the pytest idiom
+    "S603",    # subprocess calls with controlled argv (legacy script, git)
+    "S607",    # git resolved from the isolated PATH on purpose
+    "PLR2004", # exit codes are the characterized values
+    "ARG002",  # fakes implement port protocols and ignore some arguments
+    "ANN401",
+]
+# Strangler-fig migration: the legacy herdr-flow god module, moved verbatim into the
+# package. It shrinks as code is extracted into strict typed modules; these ignores are
+# the debt it still carries and must only ever be removed, never extended.
+"src/herdr_kit/cli/_legacy_flow.py" = [
+    "ANN001", "ARG001", "E501", "F541", "PLC0415", "PLR0911", "PLR0912", "PLR0913",
+    "PLR0915", "PLR0917", "PLR1714", "PLR2004", "PLW1510", "PTH109", "PTH117", "RUF005",
+    "S324", "S603", "S607", "UP017", "UP037",
+]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.format]
+docstring-code-format = true
+# Keep the moved legacy module diffable against legacy/herdr_flow.py while it shrinks.
+exclude = ["src/herdr_kit/cli/_legacy_flow.py"]
+
+# --------------------------------------------------------------------------- #
+# pyright
+# --------------------------------------------------------------------------- #
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.14"
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+
+# --------------------------------------------------------------------------- #
+# pytest
+# --------------------------------------------------------------------------- #
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+# tests/support holds harness code shared by several suites.
+pythonpath = ["tests"]
+xfail_strict = true
+
+# --------------------------------------------------------------------------- #
+# import-linter: the architecture, enforced
+# --------------------------------------------------------------------------- #
+
+[tool.importlinter]
+root_package = "herdr_kit"
+
+[[tool.importlinter.contracts]]
+name = "Each feature: application sits on top of a pure domain"
+type = "layers"
+containers = [
+    "herdr_kit.workspace",
+    "herdr_kit.planning",
+    "herdr_kit.orchestration",
+    "herdr_kit.flow",
+    "herdr_kit.verification",
+]
+layers = ["application", "domain"]
+
+[[tool.importlinter.contracts]]
+name = "Feature domains import no adapters and no cli"
+type = "forbidden"
+source_modules = [
+    "herdr_kit.workspace.domain",
+    "herdr_kit.planning.domain",
+    "herdr_kit.orchestration.domain",
+    "herdr_kit.flow.domain",
+    "herdr_kit.verification.domain",
+]
+forbidden_modules = ["herdr_kit.adapters", "herdr_kit.cli"]
+
+[[tool.importlinter.contracts]]
+name = "Only cli wires adapters (features and shared ports depend on abstractions)"
+type = "forbidden"
+source_modules = [
+    "herdr_kit.workspace",
+    "herdr_kit.planning",
+    "herdr_kit.orchestration",
+    "herdr_kit.flow",
+    "herdr_kit.verification",
+    "herdr_kit.shared",
+]
+forbidden_modules = ["herdr_kit.adapters"]
+
+[[tool.importlinter.contracts]]
+name = "Nothing but the composition root depends on cli"
+type = "forbidden"
+source_modules = [
+    "herdr_kit.workspace",
+    "herdr_kit.planning",
+    "herdr_kit.orchestration",
+    "herdr_kit.flow",
+    "herdr_kit.verification",
+    "herdr_kit.shared",
+    "herdr_kit.adapters",
+]
+forbidden_modules = ["herdr_kit.cli"]
+
+[[tool.importlinter.contracts]]
+name = "Shared ports stay feature-agnostic"
+type = "forbidden"
+source_modules = ["herdr_kit.shared"]
+forbidden_modules = [
+    "herdr_kit.workspace",
+    "herdr_kit.planning",
+    "herdr_kit.orchestration",
+    "herdr_kit.flow",
+    "herdr_kit.verification",
+]
+
+[[tool.importlinter.contracts]]
+name = "Planning knows nothing of runs and uses other features only through their domains"
+type = "forbidden"
+source_modules = ["herdr_kit.planning"]
+forbidden_modules = [
+    "herdr_kit.orchestration",
+    "herdr_kit.verification",
+    "herdr_kit.workspace.application",
+    "herdr_kit.flow.application",
+]
+
+[[tool.importlinter.contracts]]
+name = "Orchestration uses workspace and flow only through their domains"
+type = "forbidden"
+source_modules = ["herdr_kit.orchestration"]
+forbidden_modules = [
+    "herdr_kit.verification",
+    "herdr_kit.workspace.application",
+    "herdr_kit.flow.application",
+]
+
+[[tool.importlinter.contracts]]
+name = "Verification uses other features only through their domains"
+type = "forbidden"
+source_modules = ["herdr_kit.verification"]
+forbidden_modules = [
+    "herdr_kit.orchestration.application",
+    "herdr_kit.planning.application",
+    "herdr_kit.workspace.application",
+    "herdr_kit.flow.application",
+]

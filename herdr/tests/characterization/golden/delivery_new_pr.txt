@@ -1,0 +1,6 @@
+[Herdr flow] demo@acme-45-login: qa y review aprobaron el diff 0123456789abcdef. `herdr-flow gate demo@acme-45-login` da 0. Hacé la entrega en este turno:
+1. Commit con todo el diff (`git add -A && git commit`): el mensaje empieza con "ACME-45: " seguido del resumen (convención del repo). NUNCA uses --no-verify: si un hook falla, corregí el mensaje y reintentá.
+2. Push sin force: `git push -u origin HEAD:acme-45-login` (nunca --force ni --force-with-lease).
+3. Abrí el PR: `gh pr create --base develop --head acme-45-login --title "<título>" --body-file <archivo>`. Título = el mismo resumen del commit. Body: resumen del cambio, y una sección 'Review herdr-flow' con: qa=pass, review=pass sobre el diff 0123456789abcdef, más los hallazgos menores si te los pasé.
+4. NO mergees el PR: lo mergea un humano.
+Al final respondé solo con la URL del PR y terminá el turno.

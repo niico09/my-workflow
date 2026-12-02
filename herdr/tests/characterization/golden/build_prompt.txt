@@ -1,0 +1,11 @@
+[Herdr flow] repo=demo@feat/x ronda=2/2
+Sos el worker de este repo. Aplicá estos hallazgos y terminá el turno.
+Reglas: no respondas a qa/review/validator. No les escribas. No abras diálogo.
+No commitees: cuando termines, terminá el turno y la review vuelve a correr sola hasta que `herdr-flow gate demo@feat/x` dé 0.
+
+=== qa (qa-20260102T030405-0001.md) ===
+<!-- herdr-flow role=qa diff=- -->
+N+1 in list()
+
+=== review (review-20260102T030406-0001.md) ===
+blocker: a.py:3 leaks a handle
