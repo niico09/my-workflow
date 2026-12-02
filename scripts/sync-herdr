@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Sync herdr/ from a local herdr-kit checkout (stdlib only).
+
+Pipeline: git archive (without odd/) -> anonymize with private rules -> overlays
+-> ruff format -> ruff, pyright strict, lint-imports, pytest -> sensitive scan
+-> replace herdr/ -> commit (herdr-kit SHA in the message) -> push only with --push.
+Everything is built in a temp dir; any failure aborts before the repo is touched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+OVERLAYS = REPO / "scripts" / "overlays"
+DEFAULT_RULES = Path.home() / ".config" / "my-workflow" / "anonymize.rules"
+JUNK = {
+    "__pycache__", ".pytest_cache", ".ruff_cache", ".import_linter_cache",
+    ".hypothesis", ".mypy_cache", ".coverage", "htmlcov",
+}
+FIXED_WORDS = [str(Path.home())]
+TOKEN_PATTERNS = {
+    "github token": r"\bgh[pousr]_[A-Za-z0-9]{30,}",
+    "github fine-grained token": r"\bgithub_pat_[A-Za-z0-9_]{40,}",
+    "anthropic/openai key": r"\bsk-(?:ant-)?[A-Za-z0-9_-]{32,}",
+    "aws access key": r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+    "google api key": r"\bAIza[0-9A-Za-z_-]{35}\b",
+    "slack token": r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+    "npm token": r"\bnpm_[A-Za-z0-9]{36}\b",
+    "private key body": r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=]{40,}",
+    "jwt": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+}
+BAD_NAMES = re.compile(r"(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.pem|.*\.p12|.*\.pfx)$")
+
+
+class Abort(Exception):
+    pass
+
+
+def run(cmd, cwd=None, env=None, capture=False, check=True):
+    print("  $", " ".join(map(str, cmd)), flush=True)
+    r = subprocess.run(
+        list(map(str, cmd)), cwd=cwd, env=env, check=False,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None, text=capture,
+    )
+    if check and r.returncode != 0:
+        if capture and r.stdout:
+            print(r.stdout)
+        raise Abort(f"command failed ({r.returncode}): {' '.join(map(str, cmd))}")
+    return r
+
+
+def git(*args, cwd=REPO, check=True):
+    r = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
+    if check and r.returncode != 0:
+        raise Abort(f"git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def load_rules(path: Path):
+    if not path.is_file():
+        raise Abort(f"rules file not found: {path}")
+    if REPO in path.resolve().parents:
+        raise Abort("rules file must live outside the repository")
+    subs: list[tuple[str, str, str]] = []
+    sensitive: list[str] = []
+    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        kind, _, rest = line.partition(":")
+        kind, rest = kind.strip(), rest.strip()
+        if kind in ("literal", "word"):
+            src, sep, dst = rest.partition("=>")
+            if not sep or not src.strip():
+                raise Abort(f"{path}:{n}: expected 'SRC => DST'")
+            subs.append((kind, src.strip(), dst.strip()))
+        elif kind == "sensitive":
+            sensitive.append(rest)
+        else:
+            raise Abort(f"{path}:{n}: unknown rule kind '{kind}'")
+    if not subs:
+        raise Abort("rules file has no substitutions")
+    words = [s for _, s, _ in subs] + sensitive + FIXED_WORDS
+    return subs, words
+
+
+def compile_subs(subs):
+    out = []
+    for kind, src, dst in subs:
+        pat = re.compile(rf"\b{re.escape(src)}\b" if kind == "word" else re.escape(src))
+        out.append((pat, dst))
+    return out
+
+
+def text_files(root: Path):
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink() and ".git" not in p.relative_to(root).parts:
+            yield p
+
+
+def export(source: Path, ref: str, dest: Path) -> None:
+    proc = subprocess.run(
+        ["git", "-C", str(source), "archive", "--format=tar", ref, "--", ".", ":(exclude)odd"],
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise Abort(f"git archive failed: {proc.stderr.decode().strip()}")
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
+        tar.extractall(dest, filter="data")
+    if (dest / "odd").exists():
+        raise Abort("odd/ was exported")
+
+
+def anonymize(tree: Path, subs) -> int:
+    changed = 0
+    for p in text_files(tree):
+        try:
+            old = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        new = old
+        for pat, dst in subs:
+            new = pat.sub(dst, new)
+        if new != old:
+            p.write_text(new, encoding="utf-8")
+            changed += 1
+        # file names too
+    for p in sorted(tree.rglob("*"), key=lambda q: -len(q.parts)):
+        name = p.name
+        new = name
+        for pat, dst in subs:
+            new = pat.sub(dst, new)
+        if new != name:
+            p.rename(p.with_name(new))
+    return changed
+
+
+def apply_overlays(tree: Path) -> list[str]:
+    done = []
+    if OVERLAYS.is_dir():
+        for p in sorted(OVERLAYS.rglob("*")):
+            if p.is_file():
+                rel = p.relative_to(OVERLAYS)
+                target = tree / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, target)
+                done.append(str(rel))
+    return done
+
+
+def clean_junk(tree: Path) -> None:
+    for p in sorted(tree.rglob("*"), key=lambda q: -len(q.parts)):
+        if p.name in JUNK and p.exists():
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+
+
+def checks(tree: Path, tools: Path) -> None:
+    env = {**os.environ, "PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1",
+           "PATH": f"{tools}:{os.environ['PATH']}"}
+    py = tools / "python"
+    steps = [
+        ("ruff format", [tools / "ruff", "format", "--no-cache", "."]),
+        ("ruff format --check", [tools / "ruff", "format", "--check", "--no-cache", "."]),
+        ("ruff check", [tools / "ruff", "check", "--no-cache", "."]),
+        ("pyright strict", [tools / "pyright", "--pythonpath", py]),
+        ("lint-imports", [tools / "lint-imports"]),
+        ("pytest", [tools / "pytest", "-q", "-p", "no:cacheprovider"]),
+    ]
+    for name, cmd in steps:
+        print(f"== {name}", flush=True)
+        run(cmd, cwd=tree, env=env)
+
+
+def scan(trees: list[tuple[Path, list[Path]]], words: list[str]) -> list[str]:
+    word_pats = [(w, re.compile(r"(?<![A-Za-z])" + re.escape(w), re.I)) for w in dict.fromkeys(words)]
+    tok_pats = [(n, re.compile(p)) for n, p in TOKEN_PATTERNS.items()]
+    hits: list[str] = []
+    for root, files in trees:
+        for p in files:
+            rel = p.relative_to(root)
+            if BAD_NAMES.search(rel.as_posix()):
+                hits.append(f"{rel}: suspicious file name")
+            for w, pat in word_pats:
+                if pat.search(rel.as_posix()):
+                    hits.append(f"{rel}: sensitive word in path ({w})")
+            try:
+                text = p.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                for w, pat in word_pats:
+                    if pat.search(line):
+                        hits.append(f"{rel}:{n}: sensitive word ({w})")
+                for name, pat in tok_pats:
+                    if pat.search(line):
+                        hits.append(f"{rel}:{n}: {name} pattern")
+            for name, pat in tok_pats:
+                if name == "private key body" and pat.search(text):
+                    hits.append(f"{rel}: {name} pattern")
+    return list(dict.fromkeys(hits))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ref", default="HEAD", help="herdr-kit ref to export (default HEAD)")
+    ap.add_argument("--source", type=Path, default=REPO.parent / "herdr-kit", help="herdr-kit checkout")
+    ap.add_argument("--rules", type=Path, default=DEFAULT_RULES, help="private anonymize rules file")
+    ap.add_argument("--tools-bin", type=Path, default=None,
+                    help="bin dir with ruff, pyright, lint-imports, pytest, python (default <source>/.venv/bin)")
+    ap.add_argument("--dry-run", action="store_true", help="run everything, never touch the repo")
+    ap.add_argument("--push", action="store_true", help="git push origin main after committing")
+    a = ap.parse_args()
+
+    source = a.source.resolve()
+    tools = (a.tools_bin or source / ".venv" / "bin").resolve()
+    for t in ("ruff", "pyright", "lint-imports", "pytest", "python"):
+        if not (tools / t).exists():
+            raise Abort(f"missing tool: {tools / t}")
+    if git("rev-parse", "--is-inside-work-tree", cwd=source, check=False) != "true":
+        raise Abort(f"not a git checkout: {source}")
+    sha = git("rev-parse", "--verify", f"{a.ref}^{{commit}}", cwd=source)
+    if not a.dry_run:
+        if git("branch", "--show-current") != "main":
+            raise Abort("my-workflow must be on branch main")
+        if git("status", "--porcelain"):
+            raise Abort("my-workflow working tree is not clean; commit or stash first")
+    subs, words = load_rules(a.rules)
+    csubs = compile_subs(subs)
+    print(f"herdr-kit {a.ref} = {sha}")
+
+    with tempfile.TemporaryDirectory(prefix="sync-herdr-") as tmp:
+        tree = Path(tmp) / "herdr"
+        tree.mkdir()
+        print("== export (git archive, without odd/)")
+        export(source, a.ref, tree)
+        print(f"== anonymize: {anonymize(tree, csubs)} files rewritten")
+        ov = apply_overlays(tree)
+        print(f"== overlays: {', '.join(ov) or 'none'}")
+        checks(tree, tools)
+        clean_junk(tree)
+        print("== sensitive scan")
+        repo_files = [REPO / f for f in git("ls-files").splitlines() if not f.startswith("herdr/")]
+        hits = scan([(tree, list(text_files(tree))), (REPO, [p for p in repo_files if p.is_file()])], words)
+        if hits:
+            print("\n".join(f"  ! {h}" for h in hits))
+            raise Abort(f"sensitive scan found {len(hits)} hit(s); nothing committed")
+        print("  clean")
+
+        committed_tree = Path(tmp) / "committed"
+        committed_tree.mkdir()
+        arc = subprocess.run(["git", "archive", "--format=tar", "HEAD", "herdr"], cwd=REPO, capture_output=True)
+        if arc.returncode == 0:
+            with tarfile.open(fileobj=io.BytesIO(arc.stdout)) as tar:
+                tar.extractall(committed_tree, filter="data")
+        diff = subprocess.run(
+            ["diff", "-rq", str(committed_tree / "herdr"), str(tree)], capture_output=True, text=True
+        ).stdout.replace(str(committed_tree / "herdr"), "<committed herdr>").replace(str(tree), "<new herdr>")
+
+        if a.dry_run:
+            print("== dry-run: herdr/ vs new export")
+            print(diff.strip() or "  identical")
+            return 0
+
+        target = REPO / "herdr"
+        try:
+            shutil.rmtree(target)
+            shutil.copytree(tree, target, symlinks=True)
+            git("add", "-A", "--", "herdr")
+            if not git("status", "--porcelain", "--", "herdr"):
+                print("== herdr/ already up to date; nothing to commit")
+                committed = False
+            else:
+                msg = f"sync(herdr): herdr-kit {sha[:12]}\n\nSource: herdr-kit {sha} (ref {a.ref})."
+                git("commit", "-q", "-m", msg)
+                print(f"== committed {git('rev-parse', 'HEAD')}")
+                committed = True
+        except BaseException:
+            git("reset", "-q", "HEAD", "--", "herdr", check=False)
+            git("checkout", "--", "herdr", check=False)
+            git("clean", "-fdq", "--", "herdr", check=False)
+            raise
+
+    if a.push:
+        print("== push")
+        run(["git", "push", "origin", "main"], cwd=REPO)
+        print(f"pushed {git('rev-parse', 'HEAD')}")
+    else:
+        print("not pushed (use --push)" if committed else "")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Abort as e:
+        print(f"ABORT: {e}", file=sys.stderr)
+        sys.exit(1)
