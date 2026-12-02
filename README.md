@@ -6,7 +6,7 @@ I work with coding agents. Each top-level folder is one piece.
 | Folder | What it holds |
 | --- | --- |
 | [`herdr/`](herdr/) | **herdr-kit**: `herdr-orq` (plans a task, runs parallel `herdr-flow` worktree flows, verifies the result) and `herdr-flow` (findings relay with a hard round cap). See [`herdr/README.md`](herdr/README.md). |
-| [`skills/`](skills/) | Agent skills: review gates for herdr-flow, plus Spanish copy and short-form video skills under [`skills/content/`](skills/content/). |
+| [`skills/`](skills/) | Agent skills: review gates for herdr-flow. |
 
 More folders with other configuration will be added alongside `herdr/`.
 
@@ -18,15 +18,6 @@ Reusable agent skills live under `skills/`. `scripts/sync-herdr` only replaces `
 | --- | --- |
 | [`skills/review-correctness/`](skills/review-correctness/) | Pre-commit review of an uncommitted diff for correctness, security and tests. Used by the herdr-flow QA gate. |
 | [`skills/review-design/`](skills/review-design/) | Pre-commit review for design and simplicity (SOLID, DRY, blast radius). Used by the herdr-flow review gate. |
-| [`skills/content/`](skills/content/) | Copy and short-form video skills in Rioplatense Spanish, adapted from upstream MIT work. |
-
-### Content origins and licenses
-
-These are adaptations, not the original English skills. Each folder keeps `LICENSE-ORIGINAL` (MIT) and a credit section in `SKILL.md`:
-
-- `copywriting`, `copy-editing`, `social-content`: © 2025 Corey Haines, [coreyhaines31/marketingskills](https://github.com/coreyhaines31/marketingskills)
-- `humanizer`: © 2025 Siqi Chen, [blader/humanizer](https://github.com/blader/humanizer)
-- `hook-writer`, `reels-script`, `short-form-video-script`, `tiktok-script`: © 2026 Frank Heijdenrijk, [social-media-skills/skills](https://github.com/social-media-skills/skills)
 
 ### Install
 
@@ -35,17 +26,15 @@ Symlink or copy a skill folder into the agent directory you use, for example:
 ```bash
 ln -s "$PWD/skills/review-correctness" ~/.agents/skills/review-correctness
 ln -s "$PWD/skills/review-design" ~/.agents/skills/review-design
-ln -s "$PWD/skills/content/copywriting" ~/.agents/skills/copywriting
 ```
 
 The same idea works for `~/.claude/skills`, `~/.codex/skills` or `~/.config/opencode/skills`. Or, with the skills CLI:
 
 ```bash
 npx skills add niico09/my-workflow --skill review-correctness
-npx skills add niico09/my-workflow --skill copywriting
+npx skills add niico09/my-workflow --skill review-design
 ```
 
-Repeat `--skill` for each name you want (`review-design`, `copy-editing`, `social-content`, `humanizer`, `hook-writer`, `reels-script`, `short-form-video-script`, `tiktok-script`).
 
 ## Keeping `herdr/` in sync
 
