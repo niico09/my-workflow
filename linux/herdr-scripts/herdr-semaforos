@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""herdr-semaforos — surface git state as herdr workspace metadata tokens.
+
+herdr draws a Space row from metadata tokens. Radar owns the rows your
+config.toml already has; this fills three extra tokens so every repo in the
+sidebar answers "can I work here right now?":
+
+    ●   working tree has changes          (naranja)
+    ↑N  N commits not pushed              (celeste)
+    ↓N  N commits to pull first           (rojo)
+
+Nothing is reported when a repo is clean and in sync, so the row stays short.
+
+    herdr-semaforos                # dry run: show what would change
+    herdr-semaforos --apply        # write the tokens
+    herdr-semaforos install        # add the token row to config.toml + reload
+    herdr-semaforos daemon start   # keep reporting every --interval seconds
+
+Requires: herdr running, python3 (stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+CONFIG = "~/.config/herdr/config.toml"
+STATE = "~/.local/state/herdr-semaforos/state.json"
+LOG = "~/.local/state/herdr-semaforos/daemon.log"
+PID = "~/.local/state/herdr-semaforos/daemon.pid"
+SOURCE = "user:semaforos"
+STATE_VERSION = 2
+TOKENS = ("dirty", "ahead", "behind")
+LEGACY_TOKENS = TOKENS
+INDENT = ""
+GLYPH_DIRTY = "●"
+GLYPH_AHEAD = "↑"
+GLYPH_BEHIND = "↓"
+SIGNAL_ROW = """  [
+    { token = "$git", fg = "#9a9eb3", bold = true, dim = false, rules = [
+        { contains = "↓", fg = "#c04a4a" },
+        { contains = "●", fg = "#c78a1f" },
+        { contains = "↑", fg = "#89b4fa" } ] }
+  ]"""
+
+
+class HerdrError(Exception):
+    """herdr refused a command or is not reachable."""
+
+
+class ConfigError(Exception):
+    """config.toml cannot be edited safely."""
+
+
+# --------------------------------------------------------------------------- #
+# git
+# --------------------------------------------------------------------------- #
+
+
+def parse_status(text: str) -> dict[str, str]:
+    """Read `git status --porcelain --branch` into the three signals."""
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("## "):
+        return {}
+    header = lines[0][3:]
+    signals: dict[str, str] = {}
+
+    counts: dict[str, int] = {}
+    marker = header.rfind("[")
+    if marker != -1 and header.rstrip().endswith("]"):
+        for key in ("ahead", "behind"):
+            found = re.search(rf"{key} (\d+)", header[marker:])
+            if found:
+                counts[key] = int(found.group(1))
+    if counts.get("ahead"):
+        signals["ahead"] = f"{GLYPH_AHEAD}{counts['ahead']}"
+    if counts.get("behind"):
+        signals["behind"] = f"{GLYPH_BEHIND}{counts['behind']}"
+    if any(line.strip() for line in lines[1:]):
+        signals["dirty"] = GLYPH_DIRTY
+    return signals
+
+
+def git_signals(path: str) -> dict[str, str]:
+    """Signals for one directory; empty for a non-repo or a missing path."""
+    if not Path(path).is_dir():
+        return {}
+    try:
+        proc = subprocess.run(
+            ["git", "-C", path, "status", "--porcelain", "--branch"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    return parse_status(proc.stdout)
+
+
+# --------------------------------------------------------------------------- #
+# herdr state
+# --------------------------------------------------------------------------- #
+
+
+def run_herdr(args: list[str]) -> dict:
+    # A hung herdr socket must not wedge the daemon: systemd's Restart=always can
+    # only act on a process that dies, and a blocked subprocess never does. The
+    # timeout turns a stuck call into a HerdrError, which the loop already skips.
+    try:
+        proc = subprocess.run(
+            ["herdr", *args], capture_output=True, text=True, timeout=15
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HerdrError(f"herdr {' '.join(args)}: {exc}") from exc
+    if proc.returncode != 0:
+        raise HerdrError(f"herdr {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}")
+    out = (proc.stdout or "").strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise HerdrError(f"herdr {' '.join(args)}: unparsable output") from exc
+
+
+def socket_path() -> str:
+    return os.environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config/herdr/herdr.sock")
+
+
+def api_call(method: str, params: dict, path: str | None = None, timeout: float = 10.0) -> dict:
+    request = {"id": f"herdr-semaforos:{method}", "method": method, "params": params}
+    target = path or socket_path()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.connect(target)
+        except OSError as exc:
+            raise HerdrError(f"cannot reach herdr at {target}: {exc}") from exc
+        sock.sendall((json.dumps(request) + "\n").encode())
+        buffer = b""
+        while not buffer.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+    if not buffer.strip():
+        raise HerdrError(f"{method}: empty response")
+    response = json.loads(buffer.decode())
+    if response.get("error"):
+        raise HerdrError(f"{method}: {response['error']}")
+    return response.get("result", {})
+
+
+def workspace_cwds(panes: list[dict]) -> dict[str, str]:
+    """The lowest pane id of each workspace names the repo it sits in."""
+    first: dict[str, dict] = {}
+    for pane in sorted(panes, key=lambda p: str(p.get("pane_id", ""))):
+        wid = pane.get("workspace_id")
+        if wid and wid not in first:
+            first[wid] = pane
+    return {wid: p["cwd"] for wid, p in first.items() if p.get("cwd")}
+
+
+def collect() -> dict[str, dict[str, str]]:
+    """Signals per workspace id, computed from the live session."""
+    panes = run_herdr(["pane", "list"]).get("result", {}).get("panes", [])
+    out: dict[str, dict[str, str]] = {}
+    for wid, cwd in workspace_cwds(panes).items():
+        signals = git_signals(cwd)
+        if signals:
+            out[wid] = signals
+    return out
+
+
+def combined(signals: dict[str, str]) -> str:
+    """One cell for every signal, in a fixed order."""
+    return " ".join(signals[name] for name in TOKENS if signals.get(name))
+
+
+def live_tokens() -> dict[str, dict[str, str]]:
+    """The tokens herdr is actually holding, per workspace id."""
+    workspaces = run_herdr(["workspace", "list"]).get("result", {}).get("workspaces", [])
+    return {
+        str(workspace["workspace_id"]): (workspace.get("tokens") or {})
+        for workspace in workspaces
+        if workspace.get("workspace_id")
+    }
+
+
+def still_reported(
+    previous: dict[str, dict[str, str]], live: dict[str, dict[str, str]]
+) -> dict[str, dict[str, str]]:
+    """Forget remembered signals herdr is no longer holding.
+
+    Metadata lives in the server's memory, so a server restart erases every
+    token while this file still remembers writing them. Diffing against the
+    file alone is what blanked the sidebar until some repo moved: herdr had
+    nothing, the file claimed it had already reported, so the diff saw no work.
+    """
+    kept: dict[str, dict[str, str]] = {}
+    for wid, signals in previous.items():
+        value = combined(signals)
+        if value and live.get(wid, {}).get("git") == INDENT + value:
+            kept[wid] = signals
+    return kept
+
+
+def diff_tokens(
+    previous: dict[str, dict[str, str]], current: dict[str, dict[str, str]]
+) -> dict[str, dict]:
+    """What must be written so the sidebar matches `current`.
+
+    One token carries every signal, so a single cell is written or cleared and
+    the sidebar never grows a second line for a lone marker. The three legacy
+    per-signal tokens are cleared on every write, so a workspace upgraded from
+    the old layout stops carrying them.
+    """
+    plan: dict[str, dict] = {}
+    for wid, signals in current.items():
+        value = combined(signals)
+        if combined(previous.get(wid, {})) == value:
+            continue
+        if not value:
+            plan[wid] = {"set": {}, "clear": ["git", *LEGACY_TOKENS]}
+            continue
+        plan[wid] = {"set": {"git": INDENT + value}, "clear": list(LEGACY_TOKENS)}
+    for wid, before in previous.items():
+        if wid not in current and before:
+            plan[wid] = {"set": {}, "clear": ["git", *LEGACY_TOKENS]}
+    return plan
+
+
+def report(plan: dict[str, dict]) -> None:
+    for wid, change in plan.items():
+        tokens: dict[str, str | None] = dict(change["set"])
+        tokens.update({name: None for name in change["clear"]})
+        api_call(
+            "workspace.report_metadata",
+            {"workspace_id": wid, "source": SOURCE, "tokens": tokens},
+        )
+
+
+def load_state(path: str) -> tuple[int, dict[str, dict[str, str]]]:
+    """Return (state version, signals per workspace).
+
+    The flat map written by earlier versions is still readable, but reported as
+    version 0 so the caller knows to re-report everything once: the sidebar
+    token changed shape and the old ones must be cleared.
+    """
+    try:
+        raw = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0, {}
+    if not isinstance(raw, dict):
+        return 0, {}
+    if "version" in raw and isinstance(raw.get("workspaces"), dict):
+        return int(raw.get("version") or 0), raw["workspaces"]
+    return 0, raw
+
+
+def save_state(path: str, workspaces: dict[str, dict[str, str]]) -> None:
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": STATE_VERSION, "workspaces": workspaces}
+    target.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# config row
+# --------------------------------------------------------------------------- #
+
+
+def _rows_bounds(lines: list[str]) -> tuple[int, int] | None:
+    """Span of the `rows = [ ... ]` array inside [ui.sidebar.spaces]."""
+    table = None
+    for index, line in enumerate(lines):
+        if line.strip() == "[ui.sidebar.spaces]":
+            table = index
+            break
+    if table is None:
+        return None
+    start = None
+    for index in range(table + 1, len(lines)):
+        if lines[index].strip().startswith("rows") and "[" in lines[index]:
+            start = index
+            break
+        if lines[index].strip().startswith("["):
+            return None
+    if start is None:
+        return None
+    depth = 0
+    for index in range(start, len(lines)):
+        depth += lines[index].count("[") - lines[index].count("]")
+        if depth == 0:
+            return start, index
+    return None
+
+
+def _row_span(lines: list[str], start: int, end: int, needle: str) -> tuple[int, int] | None:
+    """The `[ ... ]` row that contains `needle`, inside the rows array."""
+    hit = None
+    for index in range(start, end):
+        if needle in lines[index]:
+            hit = index
+            break
+    if hit is None:
+        return None
+    top = hit
+    while top > start and lines[top].strip() != "[":
+        top -= 1
+    bottom = hit
+    while bottom < end and lines[bottom].strip() != "]":
+        bottom += 1
+    if lines[top].strip() != "[" or lines[bottom].strip() != "]":
+        return None
+    return top, bottom
+
+
+def insert_signal_row(text: str) -> tuple[str, bool]:
+    """Keep exactly one signal row in the Spaces layout, idempotently."""
+    if '"$git"' in text or "'$git'" in text:
+        return text, False
+    lines = text.splitlines()
+    bounds = _rows_bounds(lines)
+    if bounds is None:
+        return text, False
+    start, end = bounds
+
+    legacy = _row_span(lines, start, end, '"$dirty"')
+    if legacy is not None:
+        candidate = lines[: legacy[0]] + SIGNAL_ROW.splitlines() + lines[legacy[1] + 1 :]
+    else:
+        previous = start
+        for index in range(end - 1, start, -1):
+            if lines[index].strip():
+                previous = index
+                break
+        candidate = lines[:previous] + [lines[previous] + ","] + SIGNAL_ROW.splitlines() + lines[end:]
+
+    new_text = "\n".join(candidate) + ("\n" if text.endswith("\n") else "")
+    parsed = tomllib.loads(new_text)
+    rows = parsed["ui"]["sidebar"]["spaces"]["rows"]
+    if ["$git"] not in [[c["token"] for c in row] for row in rows]:
+        raise ConfigError("inserted row is not where it was expected")
+    return new_text, True
+
+
+def _prune_backups(config: Path, keep: int = 5) -> None:
+    for stale in sorted(config.parent.glob(f"{config.name}.semaforos-*.bak"))[:-keep]:
+        stale.unlink(missing_ok=True)
+
+
+def ensure_row(config: Path, reload=None) -> bool:
+    """Keep the signal row in config.toml, repairing it after a plugin rewrite.
+
+    Cheap enough to run every daemon cycle: one read plus a substring check.
+    """
+    text = config.read_text(encoding="utf-8")
+    if '"$git"' in text or "'$git'" in text:
+        return False
+    new_text, changed = insert_signal_row(text)
+    if not changed:
+        return False
+    backup = config.with_name(
+        f"{config.name}.semaforos-{time.strftime('%Y%m%d-%H%M%S')}.bak"
+    )
+    backup.write_text(text, encoding="utf-8")
+    config.write_text(new_text, encoding="utf-8")
+    try:
+        (reload or (lambda: api_call("server.reload_config", {})))()
+    except HerdrError as exc:
+        config.write_text(text, encoding="utf-8")
+        raise ConfigError(f"reload rejected the edit, restored {config.name}: {exc}") from exc
+    _prune_backups(config)
+    return True
+
+
+def install(config: str = CONFIG) -> str:
+    path = Path(config).expanduser()
+    if ensure_row(path):
+        return f"installed in {path}"
+    return "already installed"
+
+
+UNIT = """[Unit]
+Description=herdr semaphores (git state as workspace tokens)
+After=default.target
+PartOf=default.target
+
+[Service]
+Type=simple
+ExecStart={exec_path} --interval {interval} daemon loop
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"""
+
+UNIT_NAME = "herdr-semaforos.service"
+
+
+def unit_file(exec_path: str, interval: int = 60) -> str:
+    return UNIT.format(exec_path=exec_path, interval=interval)
+
+
+def systemctl(*args: str, check: bool = False) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    except OSError as exc:
+        raise ConfigError(f"systemctl not available: {exc}") from exc
+    output = (proc.stdout or proc.stderr or "").strip()
+    if check and proc.returncode != 0:
+        raise ConfigError(f"systemctl --user {' '.join(args)} failed: {output}")
+    return proc.returncode, output
+
+
+def lingers() -> bool:
+    try:
+        proc = subprocess.run(
+            ["loginctl", "show-user", os.environ.get("USER", ""), "-p", "Linger"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return False
+    return proc.stdout.strip().endswith("=yes")
+
+
+def cmd_service(args: argparse.Namespace) -> int:
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_path = unit_dir / UNIT_NAME
+    if args.action == "status":
+        active = systemctl("is-active", UNIT_NAME)[1]
+        enabled = systemctl("is-enabled", UNIT_NAME)[1]
+        linger = "yes" if lingers() else "no (starts at login, not at boot)"
+        print(f"unit:    {unit_path} ({'present' if unit_path.exists() else 'missing'})")
+        print(f"active:  {active or 'inactive'}")
+        print(f"enabled: {enabled or 'disabled'}")
+        print(f"linger:  {linger}")
+        return 0 if active == "active" else 1
+    if args.action == "remove":
+        systemctl("disable", "--now", UNIT_NAME)
+        unit_path.unlink(missing_ok=True)
+        systemctl("daemon-reload")
+        print(f"removed {unit_path}")
+        return 0
+
+    pidfile = Path(args.pid).expanduser()
+    if pidfile.exists():
+        print(f"note: a manual daemon still claims {pidfile}; run 'herdr-semaforos daemon stop'")
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(unit_file(str(Path(__file__).resolve()), args.interval), encoding="utf-8")
+    systemctl("daemon-reload", check=True)
+    systemctl("enable", "--now", UNIT_NAME, check=True)
+    print(f"installed {unit_path} and started {UNIT_NAME}")
+    if not lingers():
+        user = os.environ.get("USER", "$USER")
+        print("linger is off: the reporter starts at your next login, not at boot.")
+        print(f"enable boot start with:  loginctl enable-linger {user}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+
+
+def describe(plan: dict[str, dict]) -> str:
+    if not plan:
+        return "nothing to report: the sidebar already matches the repos"
+    lines = []
+    for wid, change in sorted(plan.items()):
+        parts = [f"{name}={value}" for name, value in change["set"].items()]
+        parts += [f"{name}=clear" for name in change["clear"]]
+        lines.append(f"  {wid:<6} {' '.join(parts)}")
+    return "\n".join(lines)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    current = collect()
+    version, previous = load_state(args.state)
+    if version != STATE_VERSION:
+        previous = {}
+    previous = still_reported(previous, live_tokens())
+    plan = diff_tokens(previous, current)
+    print(describe(plan))
+    if not args.apply:
+        print("dry run: nothing written (re-run with --apply)")
+        return 0
+    report(plan)
+    save_state(args.state, current)
+    print(f"reported {len(plan)} workspace(s)")
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    print(install(args.config))
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    pidfile = Path(args.pid).expanduser()
+    logfile = Path(args.log).expanduser()
+    if args.action == "status":
+        if not pidfile.exists():
+            print("stopped")
+            return 1
+        pid = int(pidfile.read_text().strip() or 0)
+        if pid and Path(f"/proc/{pid}").exists():
+            print(f"running (pid {pid})")
+            return 0
+        print("stale pidfile")
+        return 1
+    if args.action == "stop":
+        if systemctl("is-active", UNIT_NAME)[1] == "active":
+            print("managed by systemd; use: systemctl --user stop herdr-semaforos.service")
+            return 0
+        if not pidfile.exists():
+            print("stopped (no pidfile)")
+            return 0
+        pid = int(pidfile.read_text().strip() or 0)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        pidfile.unlink(missing_ok=True)
+        print("stopped")
+        return 0
+    if pidfile.exists():
+        pid = int(pidfile.read_text().strip() or 0)
+        if pid and Path(f"/proc/{pid}").exists():
+            print(f"already running (pid {pid})")
+            return 0
+    if systemctl("is-active", UNIT_NAME)[1] == "active":
+        print("managed by systemd; use: systemctl --user restart herdr-semaforos.service")
+        return 0
+    logfile.parent.mkdir(parents=True, exist_ok=True)
+    with logfile.open("ab") as handle:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--state",
+                args.state,
+                "--pid",
+                str(pidfile),
+                "--log",
+                str(logfile),
+                "--interval",
+                str(args.interval),
+                "daemon",
+                "loop",
+            ],
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    pidfile.write_text(str(proc.pid), encoding="utf-8")
+    print(f"started (pid {proc.pid}), logging to {logfile}")
+    return 0
+
+
+def release_pidfile(path: Path, pid: int) -> bool:
+    """Remove the pidfile only when it still names this process.
+
+    A stopping daemon and a starting one race on this file: the old loop must
+    never delete the pidfile the new loop just claimed.
+    """
+    try:
+        owner = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    if owner != str(pid):
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
+def cmd_loop(args: argparse.Namespace) -> int:
+    stop = {"now": False}
+
+    def handler(signum, frame):  # noqa: ARG001
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
+    args.apply = True
+    Path(args.pid).expanduser().parent.mkdir(parents=True, exist_ok=True)
+    Path(args.pid).expanduser().write_text(str(os.getpid()), encoding="utf-8")
+    while not stop["now"]:
+        try:
+            if ensure_row(Path(args.config).expanduser()):
+                print(f"{time.strftime('%H:%M:%S')} repaired the sidebar row", flush=True)
+            current = collect()
+            version, previous = load_state(args.state)
+            if version != STATE_VERSION:
+                previous = {}
+            previous = still_reported(previous, live_tokens())
+            plan = diff_tokens(previous, current)
+            if plan:
+                report(plan)
+                save_state(args.state, current)
+                print(f"{time.strftime('%H:%M:%S')} reported {len(plan)}", flush=True)
+        except HerdrError as exc:
+            print(f"{time.strftime('%H:%M:%S')} {exc}", flush=True)
+        for _ in range(max(1, args.interval)):
+            if stop["now"]:
+                break
+            time.sleep(1)
+    release_pidfile(Path(args.pid).expanduser(), os.getpid())
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="herdr-semaforos",
+        description="Report git state (dirty/ahead/behind) as herdr workspace tokens.",
+    )
+    parser.add_argument("--state", default=STATE, help="last reported tokens")
+    parser.add_argument("--config", default=CONFIG, help="herdr config.toml")
+    parser.add_argument("--pid", default=PID)
+    parser.add_argument("--log", default=LOG)
+    parser.add_argument("--interval", type=int, default=60, help="daemon seconds between runs")
+    parser.add_argument("--apply", action="store_true", help="write the tokens instead of a dry run")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("run", help="report changed tokens (default)")
+    sub.add_parser("install", help="add the token row to config.toml")
+    daemon = sub.add_parser("daemon", help="background reporter")
+    daemon.add_argument("action", choices=["start", "stop", "status", "loop"])
+    daemon.add_argument("--interval", type=int, default=argparse.SUPPRESS)
+    service = sub.add_parser("service", help="systemd --user unit so it survives reboots")
+    service.add_argument("action", choices=["install", "remove", "status"])
+
+    args = parser.parse_args(argv)
+    command = args.command or "run"
+
+    def dispatch() -> int:
+        if command == "install":
+            return cmd_install(args)
+        if command == "daemon":
+            if args.action == "loop":
+                return cmd_loop(args)
+            return cmd_daemon(args)
+        if command == "service":
+            return cmd_service(args)
+        return cmd_run(args)
+
+    return run_guarded(dispatch)
+
+
+def run_guarded(fn) -> int:
+    try:
+        return fn()
+    except (HerdrError, ConfigError) as exc:
+        print(f"herdr-semaforos: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as exc:
+        print(f"herdr-semaforos: missing file: {exc.filename}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

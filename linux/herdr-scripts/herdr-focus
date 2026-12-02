@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""herdr-focus — hand the Agents panel a filtered, attention-first view.
+
+With a wall of agents, the question is rarely "what is everyone doing" but
+"what needs me". This installs one transient herdr Agent view that keeps only
+`blocked` and `done` agents, ordered by attention, and takes it back down.
+
+    herdr-focus on        # install the focus view
+    herdr-focus off       # remove it, back to herdr's own panel
+    herdr-focus toggle    # what a keybinding should call
+    herdr-focus status
+
+Requires: herdr running, python3 (stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+MARKER = "~/.local/state/herdr-focus/state"
+SOURCE = "user:focus"
+LABEL = "focus"
+KEEP = ("blocked", "done")
+
+
+class HerdrError(Exception):
+    """herdr is not reachable or refused the request."""
+
+
+def view_params() -> dict:
+    return {
+        "source": SOURCE,
+        "label": LABEL,
+        "filter": {"op": "in", "field": "status", "values": list(KEEP)},
+        "sort": [
+            {"field": "attention", "order": "desc"},
+            {"field": "state_change_seq", "order": "desc"},
+        ],
+    }
+
+
+def clear_params() -> dict:
+    return {"source": SOURCE}
+
+
+def next_action(current: str) -> str:
+    return "off" if current == "on" else "on"
+
+
+def socket_path() -> str:
+    return os.environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config/herdr/herdr.sock")
+
+
+def api_call(method: str, params: dict, path: str | None = None, timeout: float = 10.0) -> dict:
+    request = {"id": f"herdr-focus:{method}", "method": method, "params": params}
+    target = path or socket_path()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.connect(target)
+        except OSError as exc:
+            raise HerdrError(f"cannot reach herdr at {target}: {exc}") from exc
+        sock.sendall((json.dumps(request) + "\n").encode())
+        buffer = b""
+        while not buffer.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+    if not buffer.strip():
+        raise HerdrError(f"{method}: empty response")
+    response = json.loads(buffer.decode())
+    if response.get("error"):
+        raise HerdrError(f"{method}: {response['error']}")
+    return response.get("result", {})
+
+
+def read_state(marker: str = MARKER) -> str:
+    try:
+        return Path(marker).expanduser().read_text(encoding="utf-8").strip() or "off"
+    except OSError:
+        return "off"
+
+
+def write_state(state: str, marker: str = MARKER) -> None:
+    path = Path(marker).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(state + "\n", encoding="utf-8")
+
+
+def turn_on(marker: str = MARKER) -> str:
+    api_call("agent.view.set", view_params())
+    write_state("on", marker)
+    return "focus view on: showing blocked and done only"
+
+
+def turn_off(marker: str = MARKER) -> str:
+    api_call("agent.view.clear", clear_params())
+    write_state("off", marker)
+    return "focus view off: herdr's own panel is back"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="herdr-focus",
+        description="Filter the herdr Agents panel down to what needs you.",
+    )
+    parser.add_argument("action", nargs="?", default="status", choices=["on", "off", "toggle", "status"])
+    parser.add_argument("--marker", default=MARKER, help="where the on/off marker lives")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "status":
+            print(read_state(args.marker))
+            return 0
+        if args.action == "toggle":
+            args.action = next_action(read_state(args.marker))
+        message = turn_on(args.marker) if args.action == "on" else turn_off(args.marker)
+        print(message)
+        return 0
+    except HerdrError as exc:
+        print(f"herdr-focus: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

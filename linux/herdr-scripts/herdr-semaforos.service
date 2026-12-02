@@ -1,0 +1,13 @@
+[Unit]
+Description=herdr semaphores (git state as workspace tokens)
+After=default.target
+PartOf=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/herdr-semaforos --interval 60 daemon loop
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

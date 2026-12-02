@@ -1,0 +1,9 @@
+# my-workflow linux shortcuts — append to ~/.bashrc (or source this file).
+
+export PATH="$HOME/.local/bin:$PATH"
+
+# Warns if the loaded NVIDIA module and the installed driver drifted after an update.
+alias check-reboot='m=$(grep -oE "[0-9]+\.[0-9]+\.[0-9]+" /proc/driver/nvidia/version | head -1); s=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1); if [ "$m" = "$s" ] && [ -d "/usr/lib/modules/$(uname -r)" ]; then echo "OK: sin reboot pendiente"; else echo "⚠ REBOOT PENDIENTE: kernel/NVIDIA desfasados"; fi'
+
+# Quick read-only system health check.
+alias estado='$HOME/.local/bin/estado-sistema'

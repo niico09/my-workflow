@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""herdr-layout — declarative pane layouts for herdr, from a JSON manifest.
+
+herdr can export a tab as a tree and apply one back (`layout.export` /
+`layout.apply`), but the API shape is verbose to hand-write. This reads a
+friendlier manifest and translates it:
+
+    { "layouts": { "acme-review": {
+        "workspace": "ACME",              # id (wN) or exact label; omit for the active one
+        "tab": "review",                  # label of the new tab
+        "focus": false,                   # optional
+        "root": {
+          "split": "right", "ratio": 0.55,
+          "a": { "pane": { "label": "be", "cwd": "/abs/be" } },
+          "b": { "split": "down",
+                 "a": { "pane": { "cwd": "/abs/fe" } },
+                 "b": { "pane": { "label": "tests" } } }
+        } } } }
+
+A node is exactly one of `{"pane": {...}}` or
+`{"split": "right"|"down", "ratio": float, "a": node, "b": node}`.
+
+    herdr-layout list
+    herdr-layout show acme-review      # translated layout.apply params, no calls
+    herdr-layout apply acme-review [--focus]
+    herdr-layout capture wQ:t2 --name fixed --write
+
+Requires: herdr running, python3 (stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_MANIFEST = "~/.config/herdr/layouts.json"
+DIRECTIONS = ("right", "down")
+DEFAULT_RATIO = 0.5
+
+
+class ManifestError(Exception):
+    """The manifest entry is malformed or names something unknown."""
+
+
+class HerdrError(Exception):
+    """herdr refused a command or is not reachable."""
+
+
+# --------------------------------------------------------------------------- #
+# node translation
+# --------------------------------------------------------------------------- #
+
+
+def _pane(node: dict) -> dict:
+    spec = node["pane"]
+    if not isinstance(spec, dict):
+        raise ManifestError("'pane' must be an object")
+    out: dict = {"type": "pane"}
+    if "label" in spec:
+        if not isinstance(spec["label"], str) or not spec["label"].strip():
+            raise ManifestError("pane 'label' must be a non-empty string")
+        out["label"] = spec["label"]
+    if "cwd" in spec:
+        cwd = spec["cwd"]
+        if not isinstance(cwd, str) or not cwd.startswith("/"):
+            raise ManifestError(f"pane 'cwd' must be an absolute path, got {cwd!r}")
+        out["cwd"] = cwd
+    if "command" in spec:
+        command = spec["command"]
+        if not isinstance(command, list) or not command or not all(
+            isinstance(part, str) and part for part in command
+        ):
+            raise ManifestError("pane 'command' must be a non-empty array of strings")
+        out["command"] = command
+    if "env" in spec:
+        env = spec["env"]
+        if not isinstance(env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in env.items()
+        ):
+            raise ManifestError("pane 'env' must be an object of strings")
+        out["env"] = env
+    return out
+
+
+def translate_node(node: dict) -> dict:
+    """Translate one manifest node into the layout.apply node shape."""
+    if not isinstance(node, dict):
+        raise ManifestError("layout node must be an object")
+    kinds = [kind for kind in ("pane", "split") if kind in node]
+    if len(kinds) != 1:
+        raise ManifestError(f"layout node needs exactly one of 'pane' or 'split', got {kinds or 'none'}")
+    if "pane" in node:
+        return _pane(node)
+
+    direction = node["split"]
+    if direction not in DIRECTIONS:
+        raise ManifestError(f"split direction must be one of {DIRECTIONS}, got {direction!r}")
+    ratio = node.get("ratio", DEFAULT_RATIO)
+    if not isinstance(ratio, (int, float)) or isinstance(ratio, bool) or not 0 < float(ratio) < 1:
+        raise ManifestError(f"split 'ratio' must be between 0 and 1 exclusive, got {ratio!r}")
+    for side in ("a", "b"):
+        if side not in node:
+            raise ManifestError(f"split needs 'a' and 'b', missing {side!r}")
+    return {
+        "type": "split",
+        "direction": direction,
+        "ratio": float(ratio),
+        "first": translate_node(node["a"]),
+        "second": translate_node(node["b"]),
+    }
+
+
+def from_api_node(node: dict) -> dict:
+    """Turn an exported node back into the manifest shape (no pane ids)."""
+    if node.get("type") == "split":
+        return {
+            "split": node["direction"],
+            "ratio": node["ratio"],
+            "a": from_api_node(node["first"]),
+            "b": from_api_node(node["second"]),
+        }
+    if node.get("type") != "pane":
+        raise ManifestError(f"unexpected exported node type {node.get('type')!r}")
+    pane = {}
+    for key in ("label", "cwd"):
+        if node.get(key) is not None:
+            pane[key] = node[key]
+    return {"pane": pane}
+
+
+# --------------------------------------------------------------------------- #
+# manifest
+# --------------------------------------------------------------------------- #
+
+
+def load_manifest(path: str) -> dict:
+    try:
+        raw = Path(path).expanduser().read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ManifestError(f"manifest not found: {path}") from exc
+    try:
+        manifest = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ManifestError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("layouts"), dict):
+        raise ManifestError(f"{path}: expected an object with a 'layouts' object")
+    return manifest
+
+
+def layout_entry(manifest: dict, name: str) -> dict:
+    entry = manifest["layouts"].get(name)
+    if not isinstance(entry, dict):
+        raise ManifestError(f"unknown layout {name!r} (have: {', '.join(sorted(manifest['layouts']))})")
+    if "root" not in entry:
+        raise ManifestError(f"layout {name!r} has no 'root'")
+    return entry
+
+
+def resolve_workspace(wanted: str | None, workspaces: list[dict]) -> str | None:
+    """Accept a workspace id or an exact label."""
+    if wanted is None:
+        return None
+    for workspace in workspaces:
+        if workspace.get("workspace_id") == wanted:
+            return wanted
+    for workspace in workspaces:
+        if workspace.get("label") == wanted:
+            return workspace["workspace_id"]
+    labels = ", ".join(sorted(str(w.get("label")) for w in workspaces))
+    raise ManifestError(f"no workspace {wanted!r} (have: {labels})")
+
+
+def apply_params(entry: dict, workspace_id: str | None, focus: bool = False) -> dict:
+    params: dict = {"root": translate_node(entry["root"])}
+    if entry.get("tab"):
+        params["tab_label"] = entry["tab"]
+    if workspace_id:
+        params["workspace_id"] = workspace_id
+    params["focus"] = bool(focus or entry.get("focus", False))
+    return params
+
+
+def append_layout(manifest: dict, name: str, layout: dict) -> dict:
+    layouts = dict(manifest.get("layouts", {}))
+    if name in layouts:
+        raise ManifestError(f"layout {name!r} already exists; pick another name")
+    layouts[name] = layout
+    return {**manifest, "layouts": layouts}
+
+
+def describe_layouts(manifest: dict) -> str:
+    lines = []
+    for name in sorted(manifest["layouts"]):
+        entry = manifest["layouts"][name]
+        workspace = entry.get("workspace") or "(active)"
+        tab = entry.get("tab") or "-"
+        panes = count_panes(entry.get("root", {}))
+        lines.append(f"  {name:<20} workspace={workspace:<16} tab={tab:<12} panes={panes}")
+    return "\n".join(lines) or "  (no layouts)"
+
+
+def count_panes(node) -> int:
+    if not isinstance(node, dict):
+        return 0
+    if "pane" in node:
+        return 1
+    return count_panes(node.get("a")) + count_panes(node.get("b"))
+
+
+# --------------------------------------------------------------------------- #
+# herdr io
+# --------------------------------------------------------------------------- #
+
+
+def run_herdr(args: list[str]) -> dict:
+    proc = subprocess.run(["herdr", *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise HerdrError(f"herdr {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}")
+    out = (proc.stdout or "").strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise HerdrError(f"herdr {' '.join(args)}: unparsable output") from exc
+
+
+def socket_path() -> str:
+    return os.environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config/herdr/herdr.sock")
+
+
+def api_call(method: str, params: dict, path: str | None = None, timeout: float = 10.0) -> dict:
+    request = {"id": f"herdr-layout:{method}", "method": method, "params": params}
+    target = path or socket_path()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.connect(target)
+        except OSError as exc:
+            raise HerdrError(f"cannot reach herdr at {target}: {exc}") from exc
+        sock.sendall((json.dumps(request) + "\n").encode())
+        buffer = b""
+        while not buffer.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+    if not buffer.strip():
+        raise HerdrError(f"{method}: empty response")
+    response = json.loads(buffer.decode())
+    if response.get("error"):
+        raise HerdrError(f"{method}: {response['error']}")
+    return response.get("result", {})
+
+
+def live_workspaces() -> list[dict]:
+    return run_herdr(["workspace", "list"]).get("result", {}).get("workspaces", [])
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+
+
+def find_tab_id(payload) -> str | None:
+    """The tab the apply created, wherever herdr nested it in the result."""
+    if isinstance(payload, dict):
+        if isinstance(payload.get("tab_id"), str):
+            return payload["tab_id"]
+        for value in payload.values():
+            found = find_tab_id(value)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for value in payload:
+            found = find_tab_id(value)
+            if found:
+                return found
+    return None
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
+    print(f"manifest {Path(args.manifest).expanduser()}")
+    print(describe_layouts(manifest))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
+    entry = layout_entry(manifest, args.name)
+    workspace_id = None
+    if entry.get("workspace"):
+        workspace_id = resolve_workspace(entry["workspace"], live_workspaces())
+    print(json.dumps(apply_params(entry, workspace_id, args.focus), indent=1))
+    return 0
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
+    entry = layout_entry(manifest, args.name)
+    workspaces = live_workspaces()
+    workspace_id = resolve_workspace(args.workspace or entry.get("workspace"), workspaces)
+    params = apply_params(entry, workspace_id, args.focus)
+    target = workspace_id or "(active workspace)"
+    if not args.apply:
+        print(f"would create a tab in {target}:")
+        print(json.dumps(params, indent=1))
+        print("dry run: nothing applied (re-run with --apply)")
+        return 0
+    result = api_call("layout.apply", params, timeout=30)
+    tab = find_tab_id(result) or "(unknown tab)"
+    print(f"applied {args.name} in {target} as tab {tab}")
+    return 0
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    exported = api_call("layout.export", {"tab_id": args.tab}, timeout=30).get("layout", {})
+    layout = {"root": from_api_node(exported.get("root", {}))}
+    if args.name:
+        layout = {**layout, "name": args.name}
+    if not args.write:
+        print(json.dumps({"layout": layout}, indent=1))
+        print("not written (re-run with --write --name NAME)")
+        return 0
+    if not args.name:
+        raise ManifestError("--write needs --name")
+    path = Path(args.manifest).expanduser()
+    manifest = load_manifest(args.manifest) if path.exists() else {"layouts": {}}
+    updated = append_layout(manifest, args.name, {"root": layout["root"]})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    print(f"captured tab {args.tab} as {args.name!r} in {path}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="herdr-layout",
+        description="Apply declarative herdr pane layouts from a JSON manifest.",
+    )
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST, help=f"default {DEFAULT_MANIFEST}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("list", help="list layouts").set_defaults(func=cmd_list)
+
+    show = sub.add_parser("show", help="print the translated layout.apply params")
+    show.add_argument("name")
+    show.add_argument("--focus", action="store_true")
+    show.set_defaults(func=cmd_show)
+
+    apply_p = sub.add_parser("apply", help="create the layout in a new tab")
+    apply_p.add_argument("name")
+    apply_p.add_argument("--workspace", help="override the manifest workspace (id or label)")
+    apply_p.add_argument("--focus", action="store_true")
+    apply_p.add_argument("--apply", action="store_true", help="write; default is a dry run")
+    apply_p.set_defaults(func=cmd_apply)
+
+    capture = sub.add_parser("capture", help="export a live tab as a manifest entry")
+    capture.add_argument("tab")
+    capture.add_argument("--name")
+    capture.add_argument("--write", action="store_true")
+    capture.set_defaults(func=cmd_capture)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (ManifestError, HerdrError) as exc:
+        print(f"herdr-layout: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as exc:
+        print(f"herdr-layout: missing file: {exc.filename}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

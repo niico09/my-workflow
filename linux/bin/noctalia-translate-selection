@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+# Open Noctalia translator with the current Wayland primary selection.
+# Intentionally do not fall back to the clipboard: it may contain stale or unrelated text.
+
+MAX_CHARS=1000
+
+selection="$(wl-paste --primary --no-newline 2>/dev/null || true)"
+
+# Keep the selection as a single shell argument while making multiline snippets launcher-friendly.
+text=${selection//$'\r'/ }
+text=${text//$'\n'/ }
+text=${text//$'\t'/ }
+
+if ((${#text} > MAX_CHARS)); then
+    text=${text:0:MAX_CHARS}
+fi
+
+if [[ -z ${text//[[:space:]]/} ]]; then
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "Noctalia translator" "No primary selection found; opening translator."
+    fi
+    noctalia msg panel-open launcher /tr
+    exit 0
+fi
+
+noctalia msg panel-open launcher "/tr $text"

@@ -7,6 +7,7 @@ I work with coding agents. Each top-level folder is one piece.
 | --- | --- |
 | [`herdr/`](herdr/) | **herdr-kit**: `herdr-orq` (plans a task, runs parallel `herdr-flow` worktree flows, verifies the result) and `herdr-flow` (findings relay with a hard round cap). See [`herdr/README.md`](herdr/README.md). |
 | [`skills/`](skills/) | Agent skills: review gates for herdr-flow. |
+| [`linux/`](linux/) | Hyprland keybinds, herdr helper scripts and small shell shortcuts. See [`linux/README.md`](linux/README.md). |
 
 More folders with other configuration will be added alongside `herdr/`.
 

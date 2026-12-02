@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""herdr-spaces — materialise grouped herdr spaces from a JSON manifest.
+
+herdr has no native workspace grouping: it only nests linked worktrees under
+their repo. This script gives you the visual tree by convention instead — one
+real space per repo, with the tree drawn as a label prefix:
+
+    ACME
+    ├─ Acme-be
+    └─ Acme-fe
+
+The manifest is the source of truth; this is idempotent, so re-running it
+after adding a repo creates only what is missing and fixes drifted labels.
+
+    herdr-spaces                 # dry run, prints the plan
+    herdr-spaces --apply         # create, rename, reorder
+    herdr-spaces --apply --file other.json
+
+Requires: herdr running, python3 (stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_MANIFEST = "~/.config/herdr/spaces.json"
+GLYPH_MID = "├─ "
+GLYPH_END = "└─ "
+DECORATION = "│|├└─ "
+
+
+class ManifestError(Exception):
+    """The manifest is malformed or self-contradictory."""
+
+
+class HerdrError(Exception):
+    """herdr refused a command or is not reachable."""
+
+
+@dataclass
+class Plan:
+    actions: list[dict] = field(default_factory=list)
+    order: list[str] = field(default_factory=list)
+    projected: list[str] = field(default_factory=list)
+    reorder: bool = False
+
+
+# --------------------------------------------------------------------------- #
+# manifest
+# --------------------------------------------------------------------------- #
+
+
+def expand(path: str, home: str | None = None) -> str:
+    home = home if home is not None else str(Path.home())
+    if path == "~":
+        return home
+    if path.startswith("~/"):
+        return os.path.join(home, path[2:])
+    return path
+
+
+def load_manifest(path: str, home: str | None = None) -> dict:
+    raw = Path(expand(path, home)).read_text(encoding="utf-8")
+    try:
+        manifest = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ManifestError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ManifestError(f"{path}: top level must be an object")
+    groups = manifest.get("groups")
+    if not isinstance(groups, list):
+        raise ManifestError(f"{path}: 'groups' must be a list")
+    validate_paths(manifest)
+    return manifest
+
+
+def validate_paths(manifest: dict, home: str | None = None) -> None:
+    """Every path must be distinct: a path mapped twice would fight itself."""
+    seen: dict[str, str] = {}
+    for group in manifest.get("groups", []):
+        label = _require_label(group, "group")
+        entries = [(label, group.get("path"))]
+        children = group.get("children", [])
+        if not isinstance(children, list):
+            raise ManifestError(f"group {label}: 'children' must be a list")
+        entries += [(_require_label(c, f"child of {label}"), c.get("path")) for c in children]
+        for entry_label, path in entries:
+            if not isinstance(path, str) or not path:
+                raise ManifestError(f"{entry_label}: missing 'path'")
+            key = expand(path, home).rstrip("/")
+            if key in seen:
+                raise ManifestError(
+                    f"path used twice: {key} ({seen[key]} and {entry_label})"
+                )
+            seen[key] = entry_label
+
+
+def _require_label(entry: dict, what: str) -> str:
+    if not isinstance(entry, dict):
+        raise ManifestError(f"{what}: entry must be an object")
+    label = entry.get("label")
+    if not isinstance(label, str) or not label.strip():
+        raise ManifestError(f"{what}: missing 'label'")
+    return label.strip()
+
+
+def expected_entries(manifest: dict, home: str | None = None) -> list[dict]:
+    """Flatten the manifest into the ordered list of spaces it describes."""
+    out: list[dict] = []
+    for group in manifest.get("groups", []):
+        label = _require_label(group, "group")
+        out.append({"path": expand(group["path"], home).rstrip("/"), "label": label, "group": label})
+        children = group.get("children", [])
+        for index, child in enumerate(children):
+            child_label = _require_label(child, f"child of {label}")
+            glyph = GLYPH_END if index == len(children) - 1 else GLYPH_MID
+            out.append(
+                {
+                    "path": expand(child["path"], home).rstrip("/"),
+                    "label": glyph + child_label,
+                    "name": child_label,
+                    "group": label,
+                }
+            )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# state and planning
+# --------------------------------------------------------------------------- #
+
+
+def normalise_label(label: str) -> str:
+    """Drop the tree decoration so a renamed space still matches its repo."""
+    text = (label or "").strip()
+    while text and text[0] in DECORATION:
+        text = text[1:]
+    return text.strip()
+
+
+def pane_cwds(panes: list[dict]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for pane in sorted(panes, key=lambda p: str(p.get("pane_id", ""))):
+        cwd = pane.get("cwd")
+        wid = pane.get("workspace_id")
+        if not cwd or not wid:
+            continue
+        for value in (cwd, pane.get("foreground_cwd")):
+            if value and value.rstrip("/") not in out.setdefault(wid, []):
+                out[wid].append(value.rstrip("/"))
+    return out
+
+
+def resolve(manifest: dict, workspaces: list[dict], panes: list[dict], home: str | None = None) -> dict:
+    """Map each manifest entry to the workspace that already represents it.
+
+    Path match first (the pane still sits in that repo), then label match (the
+    pane wandered off, but the space was already renamed to this entry).
+    """
+    cwds = pane_cwds(panes)
+    assigned: dict[int, str] = {}
+    taken: set[str] = set()
+    entries = expected_entries(manifest, home)
+
+    for index, entry in enumerate(entries):
+        for workspace in workspaces:
+            wid = workspace.get("workspace_id")
+            if not wid or wid in taken:
+                continue
+            if entry["path"] in cwds.get(wid, []):
+                assigned[index] = wid
+                taken.add(wid)
+                break
+
+    for index, entry in enumerate(entries):
+        if index in assigned:
+            continue
+        wanted = entry.get("name") or entry["label"]
+        for workspace in workspaces:
+            wid = workspace.get("workspace_id")
+            if not wid or wid in taken:
+                continue
+            if normalise_label(workspace.get("label", "")) == wanted:
+                assigned[index] = wid
+                taken.add(wid)
+                break
+
+    return {"entries": entries, "assigned": assigned, "taken": taken}
+
+
+def build_plan(manifest: dict, workspaces: list[dict], panes: list[dict], home: str | None = None) -> Plan:
+    validate_paths(manifest, home)
+    resolved = resolve(manifest, workspaces, panes, home)
+    by_id = {w["workspace_id"]: w for w in workspaces if w.get("workspace_id")}
+    plan = Plan()
+
+    for index, entry in enumerate(resolved["entries"]):
+        wid = resolved["assigned"].get(index)
+        if wid is None:
+            plan.actions.append({"op": "create", "path": entry["path"], "label": entry["label"]})
+            continue
+        current = by_id.get(wid, {}).get("label")
+        if current != entry["label"]:
+            plan.actions.append(
+                {"op": "rename", "workspace_id": wid, "label": entry["label"], "from": current}
+            )
+
+    # Order is projected over a virtual session: workspaces that do not exist
+    # yet will be created at the end, and every matched space already wears the
+    # label the apply is about to write.
+    target_by_id = {
+        resolved["assigned"][index]: entry["label"]
+        for index, entry in enumerate(resolved["entries"])
+        if index in resolved["assigned"]
+    }
+    virtual = [dict(w, label=target_by_id.get(w.get("workspace_id"), w.get("label"))) for w in workspaces]
+    for index, entry in enumerate(resolved["entries"]):
+        if index not in resolved["assigned"]:
+            virtual.append({"workspace_id": f"new:{index}", "label": entry["label"]})
+    virtual_order, _ = desired_order(manifest, virtual, panes, home)
+    labels = {w["workspace_id"]: w.get("label", w["workspace_id"]) for w in virtual}
+    plan.projected = [labels.get(wid, wid) for wid in virtual_order]
+
+    # Writing labels is not enough when a created space lands at the end and its
+    # group belongs higher up: compare against that post-write order, not against
+    # the raw current one.
+    existing = [w["workspace_id"] for w in workspaces if w.get("workspace_id")]
+    after_writes = existing + [wid for wid in virtual_order if wid not in existing]
+    plan.order = virtual_order
+    plan.reorder = virtual_order != after_writes
+    return plan
+
+
+def desired_order(
+    manifest: dict, workspaces: list[dict], panes: list[dict], home: str | None = None
+) -> tuple[list[str], bool]:
+    """Return the wanted workspace order and whether it differs from the live one."""
+    current = [w["workspace_id"] for w in workspaces if w.get("workspace_id")]
+    resolved = resolve(manifest, workspaces, panes, home)
+    grouped: list[str] = []
+    for index in range(len(resolved["entries"])):
+        wid = resolved["assigned"].get(index)
+        if wid and wid not in grouped:
+            grouped.append(wid)
+
+    if manifest.get("groups_first", True):
+        order = grouped + [wid for wid in current if wid not in grouped]
+    else:
+        order = []
+        pending = list(grouped)
+        for wid in current:
+            if wid in pending:
+                if not order or order[-1] not in grouped:
+                    order.extend(pending)
+                    pending = []
+                else:
+                    order.append(wid)
+            else:
+                order.append(wid)
+        order.extend(pending)
+        order = [wid for wid in order if wid in current]
+    return order, order != current
+
+
+# --------------------------------------------------------------------------- #
+# herdr io
+# --------------------------------------------------------------------------- #
+
+
+def run_herdr(args: list[str]) -> dict:
+    proc = subprocess.run(["herdr", *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise HerdrError(f"herdr {' '.join(args)} failed: {detail}")
+    out = (proc.stdout or "").strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise HerdrError(f"herdr {' '.join(args)}: unparsable output: {out[:200]}") from exc
+
+
+def socket_path() -> str:
+    env = os.environ.get("HERDR_SOCKET_PATH")
+    if env:
+        return env
+    return str(Path.home() / ".config" / "herdr" / "herdr.sock")
+
+
+def api_call(method: str, params: dict, path: str | None = None, timeout: float = 10.0) -> dict:
+    request = {"id": f"herdr-spaces:{method}", "method": method, "params": params}
+    target = path or socket_path()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.connect(target)
+        except OSError as exc:
+            raise HerdrError(f"cannot reach herdr at {target}: {exc}") from exc
+        sock.sendall((json.dumps(request) + "\n").encode())
+        buffer = b""
+        while not buffer.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+    if not buffer.strip():
+        raise HerdrError(f"{method}: empty response")
+    response = json.loads(buffer.decode())
+    if response.get("error"):
+        raise HerdrError(f"{method}: {response['error']}")
+    return response.get("result", {})
+
+
+def fetch_state() -> tuple[list[dict], list[dict]]:
+    workspaces = run_herdr(["workspace", "list"]).get("result", {}).get("workspaces", [])
+    panes = run_herdr(["pane", "list"]).get("result", {}).get("panes", [])
+    return workspaces, panes
+
+
+# --------------------------------------------------------------------------- #
+# apply
+# --------------------------------------------------------------------------- #
+
+
+def apply_plan(plan: Plan, manifest: dict, home: str | None = None) -> list[str]:
+    log: list[str] = []
+    for action in plan.actions:
+        if action["op"] == "create":
+            result = run_herdr(
+                [
+                    "workspace",
+                    "create",
+                    "--cwd",
+                    action["path"],
+                    "--label",
+                    action["label"],
+                    "--no-focus",
+                ]
+            ).get("result", {})
+            wid = (result.get("workspace") or {}).get("workspace_id", "?")
+            log.append(f"created {wid} {action['label']} ({action['path']})")
+        else:
+            run_herdr(["workspace", "rename", action["workspace_id"], action["label"]])
+            log.append(f"renamed {action['workspace_id']} -> {action['label']}")
+
+    workspaces, panes = fetch_state()
+    order, reorder = desired_order(manifest, workspaces, panes, home)
+    if reorder:
+        api_call("workspace.move_block", {"workspace_ids": order, "before_workspace_id": None})
+        log.append("reordered: " + " | ".join(label_of(workspaces, wid) for wid in order))
+    return log
+
+
+def label_of(workspaces: list[dict], workspace_id: str) -> str:
+    for workspace in workspaces:
+        if workspace.get("workspace_id") == workspace_id:
+            return workspace.get("label", workspace_id)
+    return workspace_id
+
+
+# --------------------------------------------------------------------------- #
+# cli
+# --------------------------------------------------------------------------- #
+
+
+def describe(plan: Plan, manifest: dict, workspaces: list[dict]) -> str:
+    entries = expected_entries(manifest)
+    lines = [f"{len(manifest.get('groups', []))} groups, {len(entries)} spaces"]
+    if not plan.actions:
+        lines.append("nothing to do: every space exists with the right label")
+    for action in plan.actions:
+        if action["op"] == "create":
+            lines.append(f"  create  {action['label']:<22} {action['path']}")
+        else:
+            lines.append(
+                f"  rename  {action['workspace_id']:<6} {action.get('from')} -> {action['label']}"
+            )
+    if plan.reorder:
+        lines.append("  order   " + " | ".join(plan.projected or plan.order))
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="herdr-spaces",
+        description="Materialise grouped herdr spaces from a JSON manifest (dry run by default).",
+    )
+    parser.add_argument("--file", default=DEFAULT_MANIFEST, help=f"manifest path (default {DEFAULT_MANIFEST})")
+    parser.add_argument("--apply", action="store_true", help="create, rename and reorder for real")
+    args = parser.parse_args(argv)
+
+    try:
+        manifest = load_manifest(args.file)
+        missing = [
+            entry["path"]
+            for entry in expected_entries(manifest)
+            if not Path(entry["path"]).is_dir()
+        ]
+        if missing:
+            raise ManifestError("directory not found: " + ", ".join(missing))
+
+        workspaces, panes = fetch_state()
+        plan = build_plan(manifest, workspaces, panes)
+        print(f"manifest {expand(args.file)}")
+        print(describe(plan, manifest, workspaces))
+
+        if not args.apply:
+            print("dry run: nothing applied (re-run with --apply)")
+            return 0
+        for line in apply_plan(plan, manifest):
+            print(f"  {line}")
+        return 0
+    except (ManifestError, HerdrError) as exc:
+        print(f"herdr-spaces: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as exc:
+        print(f"herdr-spaces: manifest not found: {exc.filename}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

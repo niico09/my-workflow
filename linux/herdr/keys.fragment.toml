@@ -1,0 +1,8 @@
+# Merge these tables into ~/.config/herdr/config.toml.
+# Assumes the usual prefix (ctrl+a). herdr-focus must be on PATH
+# (install.sh symlinks it to ~/.local/bin).
+
+[[keys.command]]
+key = "prefix+alt+f"
+command = "herdr-focus toggle"
+description = "agentes: solo lo que necesita atencion"

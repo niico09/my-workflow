@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+#
+# check-reboot: avisa si el módulo NVIDIA cargado y el driver instalado
+# quedaron desfasados tras un update (señal típica de "reiniciá antes de seguir"),
+# y si existe el directorio del kernel que está corriendo.
+#
+# Uso: .local/bin/check-reboot   (o el alias 'check-reboot' definido en ~/.bashrc)
+
+m=$(grep -oE "[0-9]+\.[0-9]+\.[0-9]+" /proc/driver/nvidia/version | head -1)
+s=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
+if [ "$m" = "$s" ] && [ -d "/usr/lib/modules/$(uname -r)" ]; then
+  echo "OK: sin reboot pendiente"
+else
+  echo "⚠ REBOOT PENDIENTE: kernel/NVIDIA desfasados"
+fi

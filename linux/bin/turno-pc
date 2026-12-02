@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# turno-pc — turno compartido para que corra UN solo trabajo pesado a la vez en la PC.
+# Lock atómico con flock(1). El turno lo sostiene siempre un proceso vivo:
+#   - `correr`: el propio wrapper mientras corre el comando.
+#   - `pedir`:  un proceso "holder" desacoplado (setsid) que sobrevive a la sesión SSH
+#               hasta `soltar` (o liberar-forzado). Si el holder muere, el kernel libera el lock.
+# Priority: names listed in TURNO_PC_PRIO_ALTA (space-separated) jump the queue;
+# everyone else waits behind them. Empty means FIFO.
+set -uo pipefail
+
+VERSION=1.0
+MAX_HORAS=${TURNO_PC_MAX_HORAS:-8}
+PRIO_ALTA_BOTS=${TURNO_PC_PRIO_ALTA:-}
+EX_OCUPADO=75   # EX_TEMPFAIL: ocupado / timeout -> reintentar más tarde
+
+# Directorio: TURNO_PC_DIR > /var/lib/turno-pc (compartido, si es escribible) > ~/.cache/turno-pc
+if [[ -n "${TURNO_PC_DIR:-}" ]]; then DIR=$TURNO_PC_DIR
+elif [[ -d /var/lib/turno-pc && -w /var/lib/turno-pc ]]; then DIR=/var/lib/turno-pc
+else DIR=$HOME/.cache/turno-pc; fi
+LOCK=$DIR/lock; ESTADO=$DIR/estado; COLA=$DIR/cola; HIST=$DIR/historial.log
+[[ $DIR == /var/lib/* ]] && umask 002
+
+die(){ echo "turno-pc: $*" >&2; exit 2; }
+ahora(){ date +%s; }
+fmt(){ date -d "@$1" '+%Y-%m-%d %H:%M:%S %Z'; }
+dur(){ local s=$1; printf '%dh%02dm%02ds' $((s/3600)) $((s%3600/60)) $((s%60)); }
+log(){ printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$HIST" 2>/dev/null || true; }
+limpio(){ tr -d '\n\r=' <<<"$*" | cut -c1-300; }
+vivo(){ [[ -n "${1:-}" && "$1" =~ ^[0-9]+$ && -d /proc/$1 ]]; }
+prio_de(){ local b=${1,,}; for x in $PRIO_ALTA_BOTS; do [[ $b == "$x" ]] && { echo 0; return; }; done; echo 1; }
+
+init(){
+  mkdir -p "$DIR" "$COLA" || die "no puedo crear $DIR"
+  [[ -e $LOCK ]] || : >>"$LOCK"
+  [[ -e $ESTADO ]] || : >>"$ESTADO"
+}
+# lectura segura (no se hace `source` de un archivo compartido)
+campo(){ local f=${2:-$ESTADO}; grep -m1 "^$1=" "$f" 2>/dev/null | cut -d= -f2-; }
+escribir_estado(){ # bot motivo pid modo token
+  local t; t=$(mktemp "$DIR/.estado.XXXXXX") || die "no puedo escribir estado"
+  printf 'BOT=%s\nMOTIVO=%s\nPID=%s\nMODO=%s\nTOKEN=%s\nDESDE=%s\nUSUARIO=%s\nHOST=%s\n' \
+    "$1" "$2" "$3" "$4" "$5" "$(ahora)" "$(id -un)" "$(hostname)" >"$t"
+  chmod 664 "$t"; mv -f "$t" "$ESTADO"
+}
+vaciar_estado(){ local t; t=$(mktemp "$DIR/.estado.XXXXXX") && chmod 664 "$t" && mv -f "$t" "$ESTADO"; }
+lock_libre(){ local fd r; exec {fd}<"$LOCK"; flock -n "$fd"; r=$?; exec {fd}<&-; return $r; }
+
+# ---------- cola con prioridad ----------
+encolar(){ # bot motivo -> imprime ruta del ticket
+  local p; p=$(prio_de "$1")
+  local f="$COLA/$p-$(date +%s%N)-$$"
+  printf 'BOT=%s\nMOTIVO=%s\nPID=%s\nDESDE=%s\nUSUARIO=%s\n' "$1" "$(limpio "$2")" "$$" "$(ahora)" "$(id -un)" >"$f"
+  chmod 664 "$f" 2>/dev/null; echo "$f"
+}
+podar_cola(){ local f; for f in "$COLA"/*; do [[ -f $f ]] || continue; vivo "$(campo PID "$f")" || rm -f "$f"; done; }
+cabeza_cola(){ podar_cola; ls -1 "$COLA" 2>/dev/null | sort | head -1; }
+
+# Espera turno respetando cola. Deja el lock tomado en el fd global LOCKFD. $3 = segundos máx ("" = infinito)
+adquirir(){
+  local bot=$1 motivo=$2 max=$3 ticket inicio avisado=0
+  exec {LOCKFD}<"$LOCK"
+  ticket=$(encolar "$bot" "$motivo"); inicio=$(ahora)
+  trap 'rm -f "$ticket"' EXIT
+  trap 'rm -f "$ticket"; exit 130' INT TERM HUP
+  while :; do
+    if [[ $(cabeza_cola) == "$(basename "$ticket")" ]] && flock -n "$LOCKFD"; then
+      rm -f "$ticket"; trap - EXIT INT TERM HUP; return 0
+    fi
+    if [[ -n $max ]] && (( $(ahora) - inicio >= max )); then
+      rm -f "$ticket"; trap - EXIT INT TERM HUP; exec {LOCKFD}<&-
+      echo "turno-pc: OCUPADO — turno de $(campo BOT) ($(campo MOTIVO)). Reintentá más tarde." >&2
+      log "OCUPADO $bot ($motivo) no obtuvo turno (holder=$(campo BOT))"
+      return 1
+    fi
+    if (( !avisado )); then echo "turno-pc: esperando turno (lo tiene: $(campo BOT) — $(campo MOTIVO))..." >&2; avisado=1; fi
+    sleep 2
+  done
+}
+parse_esperar(){ # minutos (admite decimales) -> segundos, "" = sin límite
+  [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--esperar espera minutos (número)"
+  awk -v m="$1" 'BEGIN{printf "%d", m*60}'
+}
+
+# ---------- holder desacoplado (pedir) ----------
+holder(){ # token pid_vigilado ; hereda LOCKFD con el flock tomado
+  local token=$1 vig=${2:-}
+  while :; do
+    [[ $(campo TOKEN) == "$token" ]] || exit 0            # soltar / liberar-forzado
+    if [[ -n $vig ]] && ! vivo "$vig"; then               # --pid vigilado murió
+      log "AUTO-SUELTA $(campo BOT): murió el PID vigilado $vig"; vaciar_estado; exit 0; fi
+    sleep 1
+  done
+}
+
+cmd_pedir(){
+  local max="" vig="" bot motivo
+  while [[ $# -gt 0 ]]; do case $1 in
+    --esperar) max=$(parse_esperar "${2:?}"); shift 2;;
+    --pid) vig=${2:?}; vivo "$vig" || die "--pid $vig no existe"; shift 2;;
+    *) break;; esac; done
+  bot=${1:-}; shift || true; motivo=$(limpio "$*")
+  [[ -n $bot && -n $motivo ]] || die "uso: turno-pc pedir [--esperar MIN] [--pid PID] <bot> <motivo>"
+  init
+  if [[ $(campo BOT) == "$bot" ]] && ! lock_libre; then echo "turno-pc: $bot ya tiene el turno."; return 0; fi
+  adquirir "$bot" "$motivo" "$max" || return $EX_OCUPADO
+  local token; token=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
+  escribir_estado "$bot" "$motivo" "" pedir "$token"
+  setsid "$0" _holder "$token" "$vig" </dev/null >/dev/null 2>&1 &
+  local hp=$!
+  sed -i "s/^PID=.*/PID=$hp/" "$ESTADO" 2>/dev/null || escribir_estado "$bot" "$motivo" "$hp" pedir "$token"
+  exec {LOCKFD}<&-     # ahora el lock lo sostiene solo el holder
+  log "PEDIR $bot ($motivo) holder=$hp"
+  echo "turno-pc: turno OTORGADO a $bot — $motivo (holder PID $hp). Liberalo con: turno-pc soltar $bot"
+}
+
+esperar_libre(){ local i; for i in $(seq 1 ${1:-10}); do lock_libre && return 0; sleep 1; done; return 1; }
+
+cmd_soltar(){
+  local bot=${1:-}; [[ -n $bot ]] || die "uso: turno-pc soltar <bot>"; init
+  local h; h=$(campo BOT)
+  if [[ -z $h ]]; then echo "turno-pc: no hay turno tomado."; return 0; fi
+  [[ $h == "$bot" ]] || die "el turno es de '$h', no de '$bot' (usá liberar-forzado si quedó colgado)"
+  [[ $(campo MODO) == correr ]] && die "el turno de $bot es de un 'correr' en curso (PID $(campo PID)); se libera solo al terminar"
+  vaciar_estado
+  if esperar_libre 10; then log "SOLTAR $bot"; echo "turno-pc: $bot soltó el turno."
+  else echo "turno-pc: estado vaciado pero el lock sigue tomado (¿holder colgado?). Ver 'turno-pc estado'." >&2; return 1; fi
+}
+
+# imprime veredicto: LIBRE | OK | STALE:<razón> | RESIDUAL
+veredicto(){
+  local pid desde; pid=$(campo PID); desde=$(campo DESDE)
+  if lock_libre; then [[ -n $(campo BOT) ]] && echo RESIDUAL || echo LIBRE; return; fi
+  [[ -z $(campo BOT) ]] && { echo "STALE:lock tomado sin datos de quién lo tiene"; return; }
+  vivo "$pid" || { echo "STALE:el PID $pid del holder está muerto"; return; }
+  [[ $desde =~ ^[0-9]+$ ]] && (( $(ahora) - desde > MAX_HORAS*3600 )) && { echo "STALE:lleva más de ${MAX_HORAS}h"; return; }
+  echo OK
+}
+
+cmd_estado(){
+  init; local v; v=$(veredicto)
+  case $v in
+    LIBRE) echo "Turno: LIBRE";;
+    RESIDUAL) echo "Turno: LIBRE (había estado residual de $(campo BOT); limpiado)"; vaciar_estado;;
+    *) local d; d=$(campo DESDE)
+       echo "Turno: OCUPADO por $(campo BOT) [$(campo USUARIO)] — $(campo MOTIVO)"
+       echo "  modo=$(campo MODO) pid=$(campo PID) desde=$( [[ $d ]] && fmt "$d") (hace $( [[ $d ]] && dur $(( $(ahora)-d )) ))"
+       [[ $v == STALE:* ]] && echo "  ⚠ STALE: ${v#STALE:} → se puede usar: turno-pc liberar-forzado";;
+  esac
+  podar_cola; local f n=0
+  for f in $(ls -1 "$COLA" 2>/dev/null | sort); do
+    n=$((n+1)); local p=${f%%-*}; local s; s=$(campo DESDE "$COLA/$f")
+    printf '  espera %d: %s [%s] prio=%s — %s (desde %s, pid %s)\n' "$n" "$(campo BOT "$COLA/$f")" \
+      "$(campo USUARIO "$COLA/$f")" "$([[ $p == 0 ]] && echo alta || echo baja)" "$(campo MOTIVO "$COLA/$f")" "$(fmt "$s")" "$(campo PID "$COLA/$f")"
+  done
+  (( n )) || echo "Cola: vacía"
+  case $v in STALE:*) return 3;; LIBRE|RESIDUAL) return 0;; *) return 1;; esac
+}
+
+cmd_liberar_forzado(){
+  local ya=0; [[ ${1:-} == --ya ]] && ya=1
+  init; local v; v=$(veredicto)
+  case $v in
+    LIBRE|RESIDUAL) vaciar_estado; echo "turno-pc: el turno ya estaba libre."; return 0;;
+    OK) (( ya )) || die "el turno de $(campo BOT) NO está stale (pid vivo, < ${MAX_HORAS}h). Si igual querés: liberar-forzado --ya";;
+  esac
+  local bot pid modo; bot=$(campo BOT); pid=$(campo PID); modo=$(campo MODO)
+  vaciar_estado   # holders/wrappers de turno-pc ven que su TOKEN desapareció y sueltan el lock solos
+  if esperar_libre 10; then log "LIBERAR-FORZADO $bot (pid $pid, $v)"; echo "turno-pc: turno de $bot liberado a la fuerza ($v)."; return 0; fi
+  # si no soltó: sólo señalizamos procesos que sean de turno-pc (nunca otros procesos)
+  if vivo "$pid" && tr '\0' ' ' </proc/$pid/cmdline 2>/dev/null | grep -q turno-pc; then
+    kill -TERM "$pid" 2>/dev/null && esperar_libre 5 && { log "LIBERAR-FORZADO $bot (TERM a $pid)"; echo "turno-pc: liberado (TERM al holder $pid)."; return 0; }
+  fi
+  echo "turno-pc: no pude liberar el lock. Algún proceso hereda el fd de $LOCK:" >&2
+  command -v fuser >/dev/null && fuser -v "$LOCK" >&2
+  return 1
+}
+
+cmd_correr(){
+  local max="" bot motivo
+  while [[ $# -gt 0 ]]; do case $1 in --esperar) max=$(parse_esperar "${2:?}"); shift 2;; *) break;; esac; done
+  bot=${1:-}; shift || true
+  local m=(); while [[ $# -gt 0 && $1 != -- ]]; do m+=("$1"); shift; done
+  [[ ${1:-} == -- ]] && shift
+  motivo=$(limpio "${m[*]}")
+  [[ -n $bot && -n $motivo && $# -gt 0 ]] || die "uso: turno-pc correr [--esperar MIN] <bot> <motivo> -- <comando...>"
+  init
+  if [[ $(campo BOT) == "$bot" && $(campo MODO) == pedir ]] && ! lock_libre; then
+    echo "turno-pc: $bot ya tiene el turno (pedir); corro sin re-encolar." >&2; exec "$@"; fi
+  adquirir "$bot" "$motivo" "$max" || return $EX_OCUPADO
+  local token; token=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
+  escribir_estado "$bot" "$motivo" "$$" correr "$token"; log "CORRER $bot ($motivo): $*"
+  "$@" {LOCKFD}<&- &          # el hijo NO hereda el fd del lock
+  local hijo=$! liberado=0 rc
+  trap 'kill -TERM $hijo 2>/dev/null' INT TERM HUP
+  while [[ -n $(jobs -pr) ]]; do
+    if (( !liberado )) && [[ $(campo TOKEN) != "$token" ]]; then
+      exec {LOCKFD}<&-; liberado=1; echo "turno-pc: ⚠ turno liberado a la fuerza; el comando sigue corriendo sin turno." >&2; fi
+    sleep 1
+  done
+  wait "$hijo"; rc=$?
+  if (( !liberado )); then [[ $(campo TOKEN) == "$token" ]] && vaciar_estado; exec {LOCKFD}<&-; fi
+  log "FIN $bot rc=$rc"; return $rc
+}
+
+ayuda(){ cat <<H
+turno-pc $VERSION — un solo trabajo pesado a la vez en la PC (dir: $DIR)
+
+  turno-pc correr [--esperar MIN] <bot> <motivo...> -- <comando...>
+      Espera turno, corre el comando sosteniendo el turno y lo suelta al terminar. Devuelve el rc del comando.
+  turno-pc pedir  [--esperar MIN] [--pid PID] <bot> <motivo...>
+      Toma el turno para trabajo de varios pasos / varias sesiones SSH. Lo sostiene un holder en segundo plano.
+      --pid PID: soltar automáticamente si muere ese proceso.
+  turno-pc soltar <bot>              Suelta el turno tomado con 'pedir'.
+  turno-pc estado                    Quién lo tiene, desde cuándo, si está stale, y la cola de espera.
+  turno-pc liberar-forzado [--ya]    Libera un turno stale (holder muerto o > ${MAX_HORAS}h). --ya fuerza aunque no sea stale.
+
+  --esperar MIN: minutos máx. de espera (0 = no bloquear). Sin --esperar espera indefinidamente.
+  Prioridad: los nombres en TURNO_PC_PRIO_ALTA van primero; el resto espera atrás.
+  Ejemplo: TURNO_PC_PRIO_ALTA="build test". Vacío (el default) es FIFO.
+  Los trabajos de menor prioridad pueden usar --esperar 0 y reintentar si el código es $EX_OCUPADO.
+  Códigos: 0 ok · $EX_OCUPADO ocupado/timeout · 2 uso/error · estado: 0 libre, 1 ocupado, 3 stale.
+H
+}
+
+case ${1:-} in
+  pedir) shift; cmd_pedir "$@";;
+  soltar) shift; cmd_soltar "$@";;
+  estado|status) shift; cmd_estado "$@";;
+  correr|run) shift; cmd_correr "$@";;
+  liberar-forzado) shift; cmd_liberar_forzado "$@";;
+  _holder) shift; init; holder "$@";;
+  -h|--help|help|"") ayuda;;
+  --version) echo "$VERSION";;
+  *) die "subcomando desconocido: $1 (ver turno-pc --help)";;
+esac

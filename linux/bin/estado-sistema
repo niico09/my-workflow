@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# estado-sistema — chequeo rapido de salud del sistema. ESTRICTAMENTE SOLO LECTURA.
+# No usa sudo, no modifica nada, no toca la red. Cada seccion esta protegida:
+# si algo falla, imprime "no disponible" y sigue (set -uo pipefail, sin set -e).
+# Uso: estado-sistema
+set -uo pipefail
+
+sep() { printf '\n--- %s ---\n' "$1"; }
+
+echo "===== ESTADO DEL SISTEMA ====="
+echo "(solo lectura: no usa sudo ni modifica nada)"
+
+# ---------------------------------------------------------------- Fecha/uptime
+sep "Fecha y uptime"
+printf 'Fecha:  %s\n' "$(date '+%F %T' 2>/dev/null || echo 'no disponible')"
+upt="$(uptime -p 2>/dev/null)" || upt=""
+printf 'Uptime: %s\n' "${upt:-no disponible}"
+
+# ------------------------------------------------------------------ Kernel
+sep "Kernel"
+kern="$(uname -r 2>/dev/null)" || kern=""
+kpkg="$(pacman -Q linux-cachyos 2>/dev/null | awk '{print $2}')" || kpkg=""
+if [ -z "$kern" ]; then
+  echo "Kernel: no disponible"
+elif [ -z "$kpkg" ]; then
+  echo "Kernel: $kern (paquete linux-cachyos: no disponible)"
+elif [ -d "/usr/lib/modules/$kern" ] && [ "${kern#"$kpkg"}" != "$kern" ]; then
+  echo "Kernel: $kern / paquete $kpkg -> OK"
+else
+  echo "Kernel: $kern / paquete $kpkg -> ⚠ REBOOT pendiente (kernel actualizado)"
+fi
+
+# ------------------------------------------------------------------ NVIDIA
+sep "NVIDIA"
+nver="$(awk 'NR==1 { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) { print $i; exit } }' \
+        /proc/driver/nvidia/version 2>/dev/null)" || nver=""
+nsmi=""
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nsmi="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)" || nsmi=""
+fi
+if [ -n "$nver" ] && [ -n "$nsmi" ]; then
+  if [ "$nver" = "$nsmi" ]; then
+    echo "NVIDIA: OK ($nver)"
+  else
+    echo "NVIDIA: ⚠ desfasados (modulo $nver / userspace $nsmi)"
+  fi
+elif [ -n "$nver" ]; then
+  echo "NVIDIA: modulo $nver (nvidia-smi no disponible)"
+else
+  echo "NVIDIA: no disponible"
+fi
+
+# --------------------------------------------------------- Unidades falladas
+sep "Unidades falladas"
+unds="$(systemctl --failed --no-pager 2>/dev/null | tail -n +2)"; rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "no disponible"
+elif printf '%s' "$unds" | grep -q 'loaded failed'; then
+  printf '%s\n' "$unds"
+else
+  echo "ninguna"
+fi
+
+# ------------------------------------------------- Errores del boot actual
+sep "Errores del boot actual (journalctl -b -p err)"
+errs="$(journalctl -b -p err --no-pager 2>/dev/null)"; rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "no disponible"
+elif [ -z "$errs" ]; then
+  echo "Total de lineas de error: 0"
+else
+  printf 'Total de lineas de error: %s\n' "$(printf '%s\n' "$errs" | wc -l)"
+  echo "Ultimas 5:"
+  printf '%s\n' "$errs" | tail -n 5
+fi
+
+# ------------------------------------------------------------------ Disco
+sep "Disco (/ y /home)"
+dh="$(df -h / /home 2>/dev/null | tail -n +2)" || dh=""
+printf '%s\n' "${dh:-no disponible}"
+
+# ------------------------------------------------------------------ Journal
+sep "Journal (uso en disco)"
+du="$(journalctl --disk-usage 2>/dev/null)" || du=""
+printf '%s\n' "${du:-no disponible}"
+
+# ------------------------------------------------------- Pacnew pendientes
+sep "Archivos .pacnew pendientes"
+pacs="$(find /etc -name '*.pacnew' 2>/dev/null)"
+rc=$?
+# Ojo: find devuelve rc!=0 si algun subdirectorio de /etc no es legible,
+# aunque SI imprima resultados; por eso se decide por contenido primero.
+if [ -n "$pacs" ]; then
+  printf 'Cantidad: %s\n' "$(printf '%s\n' "$pacs" | wc -l)"
+  echo "Primeros 6:"
+  printf '%s\n' "$pacs" | head -n 6
+  echo "(resolver con: sudo pacdiff)"
+elif [ "$rc" -eq 0 ]; then
+  echo "Cantidad: 0"
+else
+  echo "no disponible"
+fi
+
+# ------------------------------------------------------------------ Montajes
+sep "Montajes"
+# Nota: findmnt acepta un solo target posicional por invocacion (la forma
+# multi-target devuelve vacio y exit=1), por eso se itera target por target.
+for t in / /home /datos /juegos /boot/efi; do
+  line="$(findmnt -n -o TARGET,SOURCE,FSTYPE --target "$t" 2>/dev/null)" || line=""
+  if [ -n "$line" ]; then
+    printf '%s\n' "$line"
+  else
+    printf '%s: no montado\n' "$t"
+  fi
+done
+
+echo
+echo "===== FIN ====="
