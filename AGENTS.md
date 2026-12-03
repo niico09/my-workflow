@@ -1,7 +1,11 @@
 # my-workflow
 
-Configuración pública de flujo de trabajo y el snapshot de herdr-kit.
+Public workflow configuration and the herdr-kit snapshot.
 
-## Fuentes
+## Sources
 
-Cuando se investiga algo para resolver una duda o para desarrollar, hay que citar al final la fuente de la información (link, documento o archivo). También en las descripciones de PR.
+When researching something to answer a question or to build a feature, cite the source of the information at the end (a link, document, or file). Do the same in pull request descriptions.
+
+## Markdown language
+
+All Markdown (`.md`) files in this repository are written in English.

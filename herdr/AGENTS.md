@@ -1,7 +1,11 @@
 # herdr-kit
 
-Herramientas para orquestar y verificar flujos de herdr.
+Tools to orchestrate and verify herdr flows.
 
-## Fuentes
+## Sources
 
-Cuando se investiga algo para resolver una duda o para desarrollar, hay que citar al final la fuente de la información (link, documento o archivo). También en las descripciones de PR.
+When researching something to answer a question or to build a feature, cite the source of the information at the end (a link, document, or file). Do the same in pull request descriptions.
+
+## Markdown language
+
+All Markdown (`.md`) files in this repository are written in English.
