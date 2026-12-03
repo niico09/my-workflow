@@ -38,6 +38,7 @@ from herdr_kit.orchestration.application.resume import (
 )
 from herdr_kit.orchestration.domain.run import RunEvent, RunId, RunPhase, RunState, TaskRecord
 from herdr_kit.orchestration.domain.schedule import TaskStatus
+from herdr_kit.planning.domain.plan import Plan, PlanFormatError
 
 if TYPE_CHECKING:
     from herdr_kit.planning.domain.plan import Plan
@@ -523,6 +524,30 @@ def test_a_failing_impossible_write_does_not_change_the_runs_outcome() -> None:
 
     store.write_impossible = broken  # type: ignore[method-assign]
     state = planned_run(store, CONTRACT_FIRST)
+
+    final = use_case.run(state)
+
+    assert final.phase is RunPhase.FAILED
+    assert final.statuses()["t1"] is TaskStatus.CAPPED
+    assert "impossible" not in store.kinds(final.run_id)
+    assert any("capped" in title for title, _body in notes.sent)
+
+
+def test_a_plan_that_turns_unreadable_at_the_cap_does_not_change_the_runs_outcome() -> None:
+    flows = FakeFlowGateway(polls={T1: [CAPPED], T2: [pr("u2")]})
+    use_case, store, _, notes = make(flows)
+    state = planned_run(store, CONTRACT_FIRST)
+    loaded = store.plans[state.run_id]
+    reads = 0
+
+    def corrupt_after_dispatch_starts(_run_id: RunId) -> Plan | None:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise PlanFormatError("plan.json: invalid JSON")
+        return loaded
+
+    store.load_plan = corrupt_after_dispatch_starts  # type: ignore[method-assign]
 
     final = use_case.run(state)
 

@@ -12,6 +12,7 @@ from herdr_kit.adapters.fs_flow_state import (
     read_flow_events,
 )
 from herdr_kit.flow.domain.errors import CorruptStateError
+from herdr_kit.flow.domain.events import InvalidEventError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -154,3 +155,12 @@ def test_read_flow_events_collects_every_flow_including_nested_keys(tmp_path: Pa
 
     assert sorted(logs) == ["demo/nested", "demo@a"]
     assert read_flow_events(tmp_path / "missing") == {}
+
+
+def test_an_event_outside_the_vocabulary_is_a_programming_error_not_a_silent_skip(
+    state: FilesystemFlowState,
+) -> None:
+    with pytest.raises(InvalidEventError):
+        state.record_event("flow", "teleport", "ok")
+
+    assert state.events() == []

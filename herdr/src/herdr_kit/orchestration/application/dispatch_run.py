@@ -50,6 +50,7 @@ from herdr_kit.orchestration.domain.schedule import (
     run_outcome,
 )
 from herdr_kit.planning.domain.naming import agent_suffix, suffix_stem
+from herdr_kit.planning.domain.plan import PlanFormatError
 from herdr_kit.shared.ports.herdr import HerdrError
 
 if TYPE_CHECKING:
@@ -366,19 +367,19 @@ class DispatchRun:
         self, state: RunState, task_id: str, record: TaskRecord, round_number: int
     ) -> None:
         """Leave ``runs/<id>/IMPOSSIBLE/<task>.md`` for a capped task; never fails the run."""
-        plan = self._store.load_plan(state.run_id)
-        text = render_task_impossible(
-            run_id=str(state.run_id),
-            task_id=task_id,
-            task=plan.task(task_id) if plan else None,
-            flow_key=record.flow_key or "",
-            round_number=round_number,
-            task_file=self._store.task_file(state.run_id, task_id),
-            at=self._wall.now().isoformat(),
-        )
         try:
+            plan = self._store.load_plan(state.run_id)
+            text = render_task_impossible(
+                run_id=str(state.run_id),
+                task_id=task_id,
+                task=plan.task(task_id) if plan else None,
+                flow_key=record.flow_key or "",
+                round_number=round_number,
+                task_file=self._store.task_file(state.run_id, task_id),
+                at=self._wall.now().isoformat(),
+            )
             path = self._store.write_impossible(state.run_id, task_id, text)
-        except OSError as exc:
+        except (OSError, PlanFormatError) as exc:
             _log.warning("herdr-orq: could not write IMPOSSIBLE for %s: %s", task_id, exc)
             return
         self._journal(state, "impossible", {"task": task_id, "path": path})

@@ -327,6 +327,8 @@ def reset_state(state: RepoState) -> tuple[int, Path | None]:
         moved = target
     state.set_round(0)
     state.set_reviewed_round(-1)
+    state.clear_delivery_issue()
+    state.delivery_accepted_file.unlink(missing_ok=True)
     return len(files), moved
 
 
@@ -351,8 +353,17 @@ def notify_cap(state: RepoState, repo: dict, round_number: int) -> None:
 def write_impossible(state: RepoState, repo: dict, round_number: int) -> Path | None:
     """Leave `<state>/<key>/IMPOSSIBLE.md` (local only, metadata and names, secrets masked).
 
-    Best effort: the cap notification is the safety property and must go out regardless.
+    Best effort: the cap notification is the safety property and must go out regardless,
+    so any state that cannot be read or written yields ``None`` and a warning on stderr.
     """
+    try:
+        return _write_impossible(state, repo, round_number)
+    except (OSError, KeyError) as exc:
+        print(f"herdr-flow: no pude escribir IMPOSSIBLE.md: {exc!r}", file=sys.stderr)
+        return None
+
+
+def _write_impossible(state: RepoState, repo: dict, round_number: int) -> Path:
     processed = state.processed_hash()
     roles = list(repo["gates"])
     verdicts = tuple(
@@ -368,10 +379,7 @@ def write_impossible(state: RepoState, repo: dict, round_number: int) -> Path | 
         archive=str(state.archive), watch_log=str(state.watch_log),
     )
     path = state.root / "IMPOSSIBLE.md"
-    try:
-        write_atomic(path, render_impossible(report))
-    except OSError:
-        return None
+    write_atomic(path, render_impossible(report))
     return path
 
 
@@ -975,8 +983,16 @@ def check_awaited_delivery(config: dict, repo: dict, state: RepoState, log) -> N
     """The flow asked for a delivery: accept the PR only if it is OPEN and carries the key."""
     sync_flow_branch(state)
     pr = flow_pr(state, repo)
-    if not pr:
-        return
+    if pr:
+        settle_delivery(config, repo, state, pr, log)
+
+
+def settle_delivery(config: dict, repo: dict, state: RepoState, pr: dict, log) -> None:
+    """Accept `pr` as the delivery, or keep the flow awaiting with the reason recorded.
+
+    The awaiting marker stays while there is an issue, so the watcher re-checks the PR
+    every cycle and accepts it once it is fixed.
+    """
     issue = delivery_issue_for(config, repo, state, pr)
     if issue is None:
         state.awaiting_file.unlink(missing_ok=True)
@@ -984,6 +1000,7 @@ def check_awaited_delivery(config: dict, repo: dict, state: RepoState, log) -> N
         log(f"entrega: PR {pr.get('url')} estado={pr.get('state')}")
         state.record_event("flow", "delivery", "accepted", state.round())
         return
+    state.awaiting_file.write_text("1\n")
     if state.save_delivery_issue(issue.message):
         state.record_event("flow", "delivery", "issue", state.round())
         log(f"entrega bloqueada ({issue.code}): {issue.message}")
@@ -1004,6 +1021,11 @@ def cmd_accept_delivery(args: argparse.Namespace) -> int:
         raise FlowError(
             f"{args.repo}: no PR is known yet, nothing to accept. Wait until the developer "
             "opens it (herdr-flow wait <key> --until pr)."
+        )
+    if state.delivery_issue() is None and not state.awaiting_pr():
+        raise FlowError(
+            f"{args.repo}: no delivery is pending for {url}, nothing to accept. "
+            "accept-delivery only confirms a PR the flow refused (see herdr-flow wait <key>)."
         )
     state.accept_delivery(url)
     state.record_event("owner", "accept-delivery", "accepted")
@@ -1196,8 +1218,11 @@ def deliver(args, repo, state, diff_hash, log, tell_worker, preface: str = "",
     if not pr or stacked:
         state.awaiting_file.write_text("1\n")
         state.record_event("flow", "delivery", "asked", state.round())
-    log(f"entrega: PR {pr.get('url') if pr else 'todavía no (lo sigo esperando)'} "
-        f"estado={pr.get('state') if pr else '-'}")
+        log(f"entrega: PR {pr.get('url') if pr else 'todavía no (lo sigo esperando)'} "
+            f"estado={pr.get('state') if pr else '-'}")
+        return
+    # The PR already exists: it gets the same delivery checks as one found later.
+    settle_delivery(config, repo, state, pr, log)
 
 
 def _agent_status(name: str) -> str | None:

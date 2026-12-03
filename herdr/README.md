@@ -61,14 +61,17 @@ runs against both) and adds:
     (`demo@feat/login` with prefix `ACME` exits `1` before touching herdr) and says to arm
     `demo@acme-45-login` or use `herdr-orq plan --ticket ACME-45`. Repos without a prefix are
     unchanged.
-  - When the watcher discovers the PR it only accepts it if it is `OPEN` and, when the repo
-    has a key, its title carries it (`gh pr view --json title`). Otherwise `awaiting_pr`
+  - A PR is only accepted as the delivery if it is `OPEN` and, when the repo has a key, its
+    title carries it (`gh pr view --json title`). The check runs both when the watcher
+    discovers the PR and when a delivery is asked for a PR that already exists. Otherwise `awaiting_pr`
     stays, `wait --until pr` does not reach (its text/JSON show `delivery_issue`), the reason
     is written to `<state>/<key>/delivery_issue` and the owner is notified once, with the
     exact command to run (`gh pr edit ... --title`, `gh pr reopen ...`).
   - A PR that is already `MERGED` is not a delivery (herdr-flow never merges):
     `herdr-flow accept-delivery <key>` confirms the PR the flow found (e.g. one you merged
-    yourself), stores it in `<state>/<key>/delivery_accepted` and ends the wait.
+    yourself), stores it in `<state>/<key>/delivery_accepted` and ends the wait. It refuses
+    when no delivery is pending. `reset` forgets both `delivery_issue` and
+    `delivery_accepted`: they belong to the task that ended.
   The round cap is untouched: it was already an `if`, not a prompt.
 - At the round cap (`drain` exits `3`, nothing else changes) the flow also writes
   `<state>/<key>/IMPOSSIBLE.md`, and herdr-orq writes `runs/<id>/IMPOSSIBLE/<task>.md` for a

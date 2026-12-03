@@ -71,13 +71,17 @@ class FilesystemFlowState:
     def record_event(
         self, actor: str, action: str, result: str, round_number: int | None = None
     ) -> None:
-        """Append one event. Never raises: the log must not break the flow it describes."""
+        """Append one event; an I/O failure is ignored so the log never breaks the flow.
+
+        Raises :class:`~herdr_kit.flow.domain.events.InvalidEventError` for an action or
+        result outside the vocabulary: that is a bug in the caller, not a runtime condition.
+        """
+        event = FlowEvent(datetime.now(UTC).astimezone(), actor, action, result, round_number)
         try:
-            event = FlowEvent(datetime.now(UTC).astimezone(), actor, action, result, round_number)
             self.root.mkdir(parents=True, exist_ok=True)
             with self.events_file.open("a", encoding="utf-8") as handle:
                 handle.write(event.to_line() + "\n")
-        except OSError, ValueError:
+        except OSError:
             return
 
     def events(self) -> list[FlowEvent]:

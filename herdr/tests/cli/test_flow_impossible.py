@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 import pytest
 from support.sandbox import PACKAGE_COMMAND, Sandbox
 
+from herdr_kit.adapters.fs_flow_state import FilesystemFlowState
+from herdr_kit.cli import _legacy_flow
 from herdr_kit.cli.exit_codes import EXIT_CAP
 
 if TYPE_CHECKING:
@@ -91,3 +93,24 @@ def test_a_flow_below_the_cap_leaves_no_file(sandbox: Sandbox) -> None:
 
     assert proc.returncode == 0, proc.stderr
     assert not (flow / "IMPOSSIBLE.md").exists()
+
+
+def test_the_cap_notification_goes_out_even_when_the_state_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(_legacy_flow.HERDR, "notify", lambda t, b: sent.append((t, b)))
+    state = FilesystemFlowState(tmp_path, "demo")
+    state.ensure()
+
+    def unreadable() -> list[Path]:
+        raise OSError("inbox unreadable")
+
+    monkeypatch.setattr(state, "pending", unreadable)
+    repo = {"name": "demo", "max_rounds": 2, "gates": {"qa": "qa-agent"}}
+
+    _legacy_flow.notify_cap(state, repo, 2)
+
+    assert len(sent) == 1
+    assert "Detalle en" not in sent[0][1]
+    assert not (tmp_path / "demo" / "IMPOSSIBLE.md").exists()

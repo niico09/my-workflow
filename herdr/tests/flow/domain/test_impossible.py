@@ -92,6 +92,7 @@ def test_the_rendered_file_never_carries_a_credential_that_slipped_into_a_field(
         ("AK" + "IA" + "ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOP"),
         ("-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----", "MIIEvQ"),
         ("blob " + "Ab1" * 14, "Ab1" * 14),
+        ("secret " + "Ab1/" * 10, "Ab1/Ab1/Ab1"),
     ],
 )
 def test_mask_secrets_hides_credential_shapes(raw: str, gone: str) -> None:
@@ -109,7 +110,12 @@ def test_mask_secrets_hides_credential_shapes(raw: str, gone: str) -> None:
         "ad82d5d8350d161e",
         "https://example.invalid/pr/45",
         "review-20261203T013000-0001.md",
+        "/home/user1/projects/herdr/flow/demo/inbox",
     ],
 )
 def test_mask_secrets_leaves_ordinary_identifiers_alone(plain: str) -> None:
     assert mask_secrets(plain) == plain
+
+
+def test_mask_secrets_masks_only_the_opaque_segment_of_a_path() -> None:
+    assert mask_secrets("/srv/flows/" + "Ab1" * 14 + "/inbox") == "/srv/flows/***/inbox"

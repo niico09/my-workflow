@@ -8,6 +8,7 @@ explicit way through for a PR they merged themselves.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -209,3 +210,75 @@ def test_accept_delivery_without_a_known_pr_says_what_to_wait_for(sandbox: Sandb
 
     assert proc.returncode == EXIT_USAGE
     assert "herdr-flow wait <key> --until pr" in proc.stderr
+
+
+def deliver(watching: Watching, monkeypatch: pytest.MonkeyPatch, prefix: str = "ACME") -> None:
+    """Run `deliver` for a flow whose PR already exists (no awaiting marker beforehand)."""
+    config = {"repos": {"demo": {"commit_key_prefix": prefix}}}
+    monkeypatch.setattr(_legacy_flow, "load_config", lambda _path: config)
+    monkeypatch.setattr(_legacy_flow, "delivery_prompt", lambda *_args: "deliver now")
+    watching.state.awaiting_file.unlink()
+    _legacy_flow.deliver(
+        SimpleNamespace(config="flow.json"),
+        REPO,
+        watching.state,
+        "abc",
+        watching.logs.append,
+        lambda _text: None,
+    )
+
+
+def test_a_merged_pr_that_already_exists_at_delivery_time_is_not_a_delivery(
+    watching: Watching, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watching.pr = {"url": URL, "state": "MERGED"}
+
+    deliver(watching, monkeypatch)
+
+    assert watching.state.awaiting_pr()
+    assert f"herdr-flow accept-delivery {KEY}" in (watching.state.delivery_issue() or "")
+    assert len(watching.notes) == 1
+
+
+def test_an_existing_pr_without_the_key_in_its_title_is_not_a_delivery(
+    watching: Watching, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watching.title = "login page"
+
+    deliver(watching, monkeypatch)
+
+    assert watching.state.awaiting_pr()
+    assert f"gh pr edit {URL}" in (watching.state.delivery_issue() or "")
+
+
+def test_an_existing_open_pr_with_the_key_is_still_the_delivery(
+    watching: Watching, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deliver(watching, monkeypatch)
+
+    assert not watching.state.awaiting_pr()
+    assert watching.state.delivery_issue() is None
+
+
+def test_reset_forgets_the_previous_tasks_delivery_issue_and_acceptance(
+    watching: Watching,
+) -> None:
+    watching.state.save_delivery_issue("merged")
+    watching.state.delivery_accepted_file.write_text(f"{URL}\n", encoding="utf-8")
+
+    _legacy_flow.reset_state(watching.state)
+
+    assert watching.state.delivery_issue() is None
+    assert watching.state.accepted_delivery() is None
+
+
+def test_accept_delivery_refuses_when_no_delivery_is_pending(sandbox: Sandbox) -> None:
+    flow = sandbox.flow_dir(KEY)
+    flow.mkdir(parents=True)
+    (flow / "pr_url").write_text(f"{URL}\n", encoding="utf-8")
+
+    proc = sandbox.run("accept-delivery", KEY)
+
+    assert proc.returncode == EXIT_USAGE
+    assert "nothing to accept" in proc.stderr
+    assert not (flow / "delivery_accepted").exists()

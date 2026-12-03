@@ -33,7 +33,21 @@ def mask_secrets(text: str) -> str:
     text = _PRIVATE_KEY.sub(MASK, text)
     text = _ASSIGNMENT.sub(rf"\1={MASK}", text)
     text = _KNOWN_TOKENS.sub(MASK, text)
-    return _OPAQUE.sub(MASK, text)
+    return _OPAQUE.sub(lambda match: _mask_opaque(match, text), text)
+
+
+def _mask_opaque(match: re.Match[str], text: str) -> str:
+    """Mask an opaque run, except the ordinary segments of a path.
+
+    A run right after ``/`` is part of a path (``/home/user1/projects/...``): only its
+    segments that are opaque on their own are masked. Elsewhere a ``/`` is base64 and
+    the whole run is masked.
+    """
+    if match.start() == 0 or text[match.start() - 1] != "/":
+        return MASK
+    return "/".join(
+        MASK if _OPAQUE.fullmatch(segment) else segment for segment in match[0].split("/")
+    )
 
 
 @dataclass(frozen=True, slots=True)
