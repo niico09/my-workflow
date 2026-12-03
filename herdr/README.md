@@ -56,6 +56,43 @@ runs against both) and adds:
 - `herdr-flow arm` refusing because the flow's agents are alive ("flow already armed",
   nothing applied) exits `12` instead of `1` (the message is unchanged), so callers
   tell it apart without reading stderr. The legacy script still exits `1`.
+- Delivery rules enforced in code, not only in the prompt (packaged CLI only):
+  - `arm` on a repo with `commit_key_prefix` refuses a branch without that card key
+    (`demo@feat/login` with prefix `ACME` exits `1` before touching herdr) and says to arm
+    `demo@acme-45-login` or use `herdr-orq plan --ticket ACME-45`. Repos without a prefix are
+    unchanged.
+  - A PR is only accepted as the delivery if it is `OPEN` and, when the repo has a key, its
+    title carries it (`gh pr view --json title`). The check runs both when the watcher
+    discovers the PR and when a delivery is asked for a PR that already exists. Otherwise `awaiting_pr`
+    stays, `wait --until pr` does not reach (its text/JSON show `delivery_issue`), the reason
+    is written to `<state>/<key>/delivery_issue` and the owner is notified once, with the
+    exact command to run (`gh pr edit ... --title`, `gh pr reopen ...`).
+  - A PR that is already `MERGED` is not a delivery (herdr-flow never merges):
+    `herdr-flow accept-delivery <key>` confirms the PR the flow found (e.g. one you merged
+    yourself), stores it in `<state>/<key>/delivery_accepted` and ends the wait. It refuses
+    when no delivery is pending. `reset` forgets both `delivery_issue` and
+    `delivery_accepted`: they belong to the task that ended.
+  The round cap is untouched: it was already an `if`, not a prompt.
+- At the round cap (`drain` exits `3`, nothing else changes) the flow also writes
+  `<state>/<key>/IMPOSSIBLE.md`, and herdr-orq writes `runs/<id>/IMPOSSIBLE/<task>.md` for a
+  task whose flow capped (journaled as `impossible`). Both are local only: the flow file
+  lists the task brief's path, the diff hash, each gate's verdict, the *names* of the pending
+  findings and where to look; the run file lists the task, its brief path and acceptance
+  criteria. No prompts, diffs or finding bodies, and anything credential-shaped is masked
+  (`***`). A later cap overwrites the file with the latest state; the cap notification names
+  its path.
+- Every flow keeps `<state>/<key>/events.jsonl`: one line per event with a time, an actor
+  (`owner`, `flow` or a gate role), an action (`arm`, `post`, `verdict`, `review`, `round`,
+  `cap`, `delivery`, `accept-delivery`, `reset`), a result and, when it applies, the round.
+  The vocabulary is closed and there is no field for a prompt, a diff, a finding or a secret
+  (an unrecognised line is ignored on read; writing never breaks the command).
+  `herdr-orq report --flows [--flow-state-dir DIR]` adds counts from those logs (rounds sent,
+  caps, deliveries asked, blocked and accepted, owner actions); without `--flows` the report
+  is unchanged.
+  `herdr-orq report --with-reverts [--reverts-repo OWNER/REPO]` adds the revert rate: of the
+  newest 100 merged PRs (`gh pr list`, read-only; the only `gh` call the report makes and only
+  with the flag), how many a PR titled `Revert "<title>"` names. It is a title heuristic, so
+  it prints `n/d` when `gh` fails or nothing merged; the JSON carries counts, never titles.
 
 ## herdr-init
 
@@ -243,7 +280,7 @@ integrates the PRs locally and verifies them end to end.
   waiting run and goes on to verify it (re-arming a task that was being armed is safe:
   herdr-flow's "already armed" refusal counts as armed), and verifies an integrating or
   verifying run.
-- `herdr-orq report [run-id | --all | --last N] [--json]` reads the run folders and never
+- `herdr-orq report [run-id | --all | --last N] [--json] [--flows] [--with-reverts]` reads the run folders and never
   writes: final phase, wall and per-phase time, each task's result, plan failures, the
   Claude→pi fallback, rounds at a cap, verification attempts (first attempt vs E2E repair)
   and a merge conflict in the last `report.md`. With `--all` / `--last N` it adds rates and
@@ -387,7 +424,15 @@ uv run pytest -q                # tests (characterization runs against both impl
 HERDR_FLOW_IMPL=package uv run pytest tests/characterization    # only the migrated entry point
 HERDR_FLOW_IMPL=snapshot uv run pytest tests/characterization   # only legacy/herdr_flow.py
 UPDATE_GOLDEN=1 uv run pytest tests/characterization   # rewrite golden files, then review the diff
+uv run pytest tests/simulation tests/characterization tests/flow   # before releasing a change to the flow loop
 ```
+
+`tests/simulation/` is the edge-case pack for the review/drain/delivery loop: stories over a
+scripted world (`tests/simulation/world.py`: fake gates, fake `gh`, recording herdr, the real
+watcher cycle and drain) for the round cap, a herdr failure in a drain, a silent or blocked
+gate, a diff that changes mid-review, stacked and minor-findings deliveries, a PR without the
+key or already merged, late findings, and `arm` without the card key. Run it before changing
+the loop; a change that loosens the cap or accepts a merged PR as a delivery must break one.
 
 The characterization suite never touches real state: it points `--config`, `--state-dir`,
 `HOME` and the XDG dirs into a temp dir, and shadows `herdr`, `herdr-layout`, `gh`,

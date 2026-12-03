@@ -56,6 +56,10 @@ class RunStore(Protocol):
         :meth:`save_plan` wrote, for ``herdr-flow arm --task-file``."""
         ...
 
+    def write_impossible(self, run_id: RunId, task_id: str, text: str) -> str:
+        """Write ``IMPOSSIBLE/<task-id>.md`` under the run and return its absolute path."""
+        ...
+
     def append_event(self, run_id: RunId, entry: JournalEntry) -> None: ...
 
     def events(self, run_id: RunId) -> list[JournalEntry]:

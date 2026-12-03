@@ -12,10 +12,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from herdr_kit.adapters.fs_flow_state import read_flow_events
 from herdr_kit.adapters.fs_run_store import REPORT_FILE
+from herdr_kit.adapters.gh_host import GhCliHost
 from herdr_kit.cli.exit_codes import EXIT_OK
+from herdr_kit.flow.domain.events import FlowActivity, summarize
+from herdr_kit.orchestration.domain.reverts import WINDOW, RevertFigure, revert_rate
 from herdr_kit.orchestration.domain.run import RunId, RunStateFormatError
 from herdr_kit.orchestration.domain.run_report import (
     AggregateReport,
@@ -29,6 +36,7 @@ from herdr_kit.orchestration.domain.run_report import (
     build_run_report,
 )
 from herdr_kit.planning.domain.plan import PlanFormatError
+from herdr_kit.verification.application.ports import GitHostError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -36,6 +44,7 @@ if TYPE_CHECKING:
     from herdr_kit.adapters.fs_run_store import FilesystemRunStore
 
 ND = "n/d"
+type MergedTitles = Callable[[str | None, int, str | None], list[str]]
 UNREADABLE = (RunStateFormatError, PlanFormatError, ValueError, OSError)
 PHASE_ORDER = (
     "planning",
@@ -67,6 +76,27 @@ def add_report_parser(commands: SubParsers) -> None:
     )
     report.add_argument("--parent", default=".", help="parent directory (default: .)")
     report.add_argument("--json", action="store_true", help="print one JSON object")
+    report.add_argument(
+        "--flows",
+        action="store_true",
+        help="also count what the flows' events.jsonl logs record (counts only, no text)",
+    )
+    report.add_argument(
+        "--with-reverts",
+        action="store_true",
+        help="also print the revert rate of merged PRs (runs `gh pr list`; off by default)",
+    )
+    report.add_argument(
+        "--reverts-repo",
+        default=None,
+        metavar="OWNER/REPO",
+        help="repository for --with-reverts (default: the one in --parent)",
+    )
+    report.add_argument(
+        "--flow-state-dir",
+        default=None,
+        help="flow state root for --flows (default $XDG_STATE_HOME/herdr/flow)",
+    )
 
 
 def _positive_int(text: str) -> int:
@@ -79,29 +109,111 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def flow_activity(args: argparse.Namespace, environ: Mapping[str, str]) -> FlowActivity | None:
+    """The activity of every flow under the state root, only when ``--flows`` asked for it."""
+    if not getattr(args, "flows", False):
+        return None
+    if args.flow_state_dir:
+        root = Path(args.flow_state_dir)
+    else:
+        base = environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+        root = Path(base) / "herdr" / "flow"
+    return summarize(read_flow_events(root))
+
+
+def render_activity(activity: FlowActivity) -> str:
+    return "\n".join(
+        [
+            f"flows ({activity.flows} with events, {activity.events} events; counts only):",
+            f"  correction rounds sent: {activity.rounds_sent}   round caps: {activity.caps}",
+            f"  deliveries asked: {activity.deliveries_asked}   "
+            f"blocked: {activity.deliveries_blocked}   accepted: {activity.deliveries_accepted}",
+            f"  owner actions (arm, reset, accept-delivery): {activity.owner_actions}",
+        ]
+    )
+
+
+def revert_figure(
+    args: argparse.Namespace, merged_titles: MergedTitles | None
+) -> RevertFigure | None:
+    """The revert rate, only when ``--with-reverts`` asked for it (the only ``gh`` call)."""
+    if not getattr(args, "with_reverts", False):
+        return None
+    fetch = merged_titles or GhCliHost().merged_pr_titles
+    try:
+        titles = fetch(args.reverts_repo, WINDOW, args.parent)
+    except GitHostError as exc:
+        return RevertFigure(WINDOW, error=str(exc).splitlines()[0][:200])
+    return RevertFigure(WINDOW, rate=revert_rate(titles))
+
+
+def render_reverts(figure: RevertFigure) -> str:
+    if figure.rate is None:
+        return f"revert rate: {ND} ({figure.error or 'no data'})"
+    return (
+        f"revert rate: {fmt_rate(figure.rate)} of the newest {figure.window} merged PRs "
+        '(title heuristic: a PR titled Revert "<title>")'
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Extras:
+    """The opt-in sections appended to a report: flow event counts and the revert rate."""
+
+    flows: FlowActivity | None = None
+    reverts: RevertFigure | None = None
+
+    def document(self) -> dict[str, object]:
+        document: dict[str, object] = {}
+        if self.flows is not None:
+            document["flows"] = self.flows.to_document()
+        if self.reverts is not None:
+            document["reverts"] = self.reverts.to_document()
+        return document
+
+    def blocks(self) -> list[str]:
+        blocks = [render_activity(self.flows)] if self.flows is not None else []
+        return blocks + ([render_reverts(self.reverts)] if self.reverts is not None else [])
+
+
 def run_report(
-    store: FilesystemRunStore, args: argparse.Namespace, out: Callable[[str], None] = print
+    store: FilesystemRunStore,
+    args: argparse.Namespace,
+    out: Callable[[str], None] = print,
+    environ: Mapping[str, str] | None = None,
+    merged_titles: MergedTitles | None = None,
 ) -> int:
     """Raises :class:`RunNotFoundError` for an unknown run id and the ``UNREADABLE``
     errors for a single run that cannot be read; ``--all``/``--last`` skip such runs."""
+    extras = Extras(
+        flow_activity(args, os.environ if environ is None else environ),
+        revert_figure(args, merged_titles),
+    )
     if args.all or args.last is not None:
         ids = store.list_ids()
         chosen = ids if args.all else ids[-args.last :]
-        return _many(store, chosen, as_json=args.json, out=out)
+        return _many(store, chosen, as_json=args.json, out=out, extras=extras)
     if args.run_id is None:
         ids = store.list_ids()
         if not ids:
-            out("herdr-orq: no runs yet" if not args.json else json.dumps({"runs": []}))
+            if args.json:
+                out(json.dumps({"runs": [], **extras.document()}))
+            else:
+                out("herdr-orq: no runs yet")
+                for block in extras.blocks():
+                    out(block)
             return EXIT_OK
         run_id = ids[-1]
     else:
         run_id = RunId.parse(args.run_id)
     report = _load(store, run_id)
-    out(
-        json.dumps(report.to_document(), indent=1, ensure_ascii=False)
-        if args.json
-        else render_run(report)
-    )
+    if args.json:
+        out(json.dumps({**report.to_document(), **extras.document()}, indent=1, ensure_ascii=False))
+    else:
+        out(render_run(report))
+        for block in extras.blocks():
+            out("")
+            out(block)
     return EXIT_OK
 
 
@@ -118,7 +230,12 @@ def _load(store: FilesystemRunStore, run_id: RunId) -> RunReport:
 
 
 def _many(
-    store: FilesystemRunStore, ids: list[RunId], *, as_json: bool, out: Callable[[str], None]
+    store: FilesystemRunStore,
+    ids: list[RunId],
+    *,
+    as_json: bool,
+    out: Callable[[str], None],
+    extras: Extras | None = None,
 ) -> int:
     reports: list[RunReport] = []
     skipped: dict[str, str] = {}
@@ -129,11 +246,12 @@ def _many(
             skipped[str(run_id)] = str(exc)
     total = aggregate(reports)
     if as_json:
-        document = {
+        document: dict[str, object] = {
             "runs": [report.to_document() for report in reports],
             "aggregate": total.to_document(),
             "skipped": skipped,
         }
+        document.update(extras.document() if extras else {})
         out(json.dumps(document, indent=1, ensure_ascii=False))
         return EXIT_OK
     out(render_table(reports))
@@ -141,6 +259,9 @@ def _many(
         out(f"{run_id}  unreadable: {reason}")
     out("")
     out(render_aggregate(total))
+    for block in extras.blocks() if extras else []:
+        out("")
+        out(block)
     return EXIT_OK
 
 

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 class InMemoryRunStore:
     states: dict[RunId, RunState] = field(default_factory=dict)
     reports: dict[RunId, str] = field(default_factory=dict)
+    impossible: dict[tuple[RunId, str], str] = field(default_factory=dict)
     plans: dict[RunId, Plan] = field(default_factory=dict)
     journal: dict[RunId, list[JournalEntry]] = field(default_factory=dict)
 
@@ -71,6 +72,10 @@ class InMemoryRunStore:
 
     def run_dir(self, run_id: RunId) -> PurePosixPath:
         return PurePosixPath("/runs") / str(run_id)
+
+    def write_impossible(self, run_id: RunId, task_id: str, text: str) -> str:
+        self.impossible[(run_id, task_id)] = text
+        return f"{self.run_dir(run_id)}/IMPOSSIBLE/{task_id}.md"
 
     def write_report(self, run_id: RunId, text: str) -> str:
         self.reports[run_id] = text

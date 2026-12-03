@@ -9,8 +9,11 @@ Layout under the state root (default ``$XDG_STATE_HOME/herdr/flow``)::
     <key>/verdicts/<role>.<diff_hash>   "pass" | "fail"
     <key>/processed_hash   last diff the review cycle finished with
     <key>/cwd, branch, base_branch, pr_url, awaiting_pr, contract_sent, issues
+    <key>/delivery_issue   why the discovered PR is not accepted yet (absent when it is)
+    <key>/delivery_accepted   PR URL the owner confirmed with ``accept-delivery``
     <key>/task.md          task text given to ``arm --task-file``
     <key>/agent_suffix     suffix given to ``arm --agent-suffix`` ("s\\n")
+    <key>/events.jsonl     who asked / what ran / result, metadata only (see flow.domain.events)
     <key>/lock, cycle.lock, watch.log, index-cache/
 
 The key is used verbatim as a relative path, so a key with ``/`` nests directories
@@ -20,9 +23,11 @@ The key is used verbatim as a relative path, so a key with ``/`` nests directori
 from __future__ import annotations
 
 import fcntl
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from herdr_kit.flow.domain.errors import CorruptStateError
+from herdr_kit.flow.domain.events import FlowEvent, parse_log
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -56,9 +61,34 @@ class FilesystemFlowState:
         self.base_file = self.root / "base_branch"
         self.branch_file = self.root / "branch"
         self.issues_file = self.root / "issues"
+        self.events_file = self.root / "events.jsonl"
         self.awaiting_file = self.root / "awaiting_pr"
+        self.delivery_issue_file = self.root / "delivery_issue"
+        self.delivery_accepted_file = self.root / "delivery_accepted"
         self.task_file = self.root / "task.md"
         self.agent_suffix_file = self.root / "agent_suffix"
+
+    def record_event(
+        self, actor: str, action: str, result: str, round_number: int | None = None
+    ) -> None:
+        """Append one event; an I/O failure is ignored so the log never breaks the flow.
+
+        Raises :class:`~herdr_kit.flow.domain.events.InvalidEventError` for an action or
+        result outside the vocabulary: that is a bug in the caller, not a runtime condition.
+        """
+        event = FlowEvent(datetime.now(UTC).astimezone(), actor, action, result, round_number)
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            with self.events_file.open("a", encoding="utf-8") as handle:
+                handle.write(event.to_line() + "\n")
+        except OSError:
+            return
+
+    def events(self) -> list[FlowEvent]:
+        try:
+            return parse_log(self.events_file.read_text(encoding="utf-8"))
+        except OSError:
+            return []
 
     def ensure(self) -> None:
         self.inbox.mkdir(parents=True, exist_ok=True)
@@ -114,6 +144,31 @@ class FilesystemFlowState:
     def awaiting_pr(self) -> bool:
         return self.awaiting_file.exists()
 
+    def delivery_issue(self) -> str | None:
+        return _read_stripped(self.delivery_issue_file)
+
+    def save_delivery_issue(self, message: str) -> bool:
+        """Record why the PR is not accepted; ``True`` when this is news (a new message)."""
+        if self.delivery_issue() == message:
+            return False
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.delivery_issue_file.write_text(message + "\n", encoding="utf-8")
+        return True
+
+    def clear_delivery_issue(self) -> None:
+        self.delivery_issue_file.unlink(missing_ok=True)
+
+    def accepted_delivery(self) -> str | None:
+        """The PR URL the owner confirmed with ``accept-delivery``."""
+        return _read_stripped(self.delivery_accepted_file)
+
+    def accept_delivery(self, url: str) -> None:
+        """The owner confirms ``url`` as the delivery: the issue and the wait end."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.delivery_accepted_file.write_text(f"{url}\n", encoding="utf-8")
+        self.clear_delivery_issue()
+        self.awaiting_file.unlink(missing_ok=True)
+
     # -- onboarding --------------------------------------------------------- #
 
     def task(self) -> str | None:
@@ -160,6 +215,21 @@ class FilesystemFlowState:
             handle.close()
             return None
         return handle
+
+
+def read_flow_events(root: Path) -> dict[str, list[FlowEvent]]:
+    """Every flow's events under a state root, by flow key (a key may nest directories)."""
+    logs: dict[str, list[FlowEvent]] = {}
+    if not root.is_dir():
+        return logs
+    for path in sorted(root.rglob("events.jsonl")):
+        try:
+            logs[path.parent.relative_to(root).as_posix()] = parse_log(
+                path.read_text(encoding="utf-8")
+            )
+        except OSError:
+            continue
+    return logs
 
 
 class FilesystemFlowStore:

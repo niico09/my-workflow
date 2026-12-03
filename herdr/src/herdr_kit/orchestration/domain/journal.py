@@ -9,7 +9,8 @@ out when its value is unknown (never written as ``0`` or an empty string). The k
   ``backend_switch`` (``from``, ``to``, ``reason``);
 * dispatch: ``task_status`` (``task``, ``from``, ``to``, ``pr_url``, ``detail``),
   ``task_round`` (``task``, ``round``, ``from`` the previous round or ``-``, ``state``
-  developing/pr_open/capped, ``final`` yes when the flow ended), ``repoll``;
+  developing/pr_open/capped, ``final`` yes when the flow ended), ``repoll``,
+  ``impossible`` (``task``, ``path`` of the ``IMPOSSIBLE/<task>.md`` a capped task left);
 * verification: ``verification_started``, ``integration_ref``, ``integration_failed``
   (``cause`` conflict/refused/error, ``repo``, ``branch``/``task``/``pr``/``files``,
   ``detail``), ``env_files``, ``e2e_result`` (``first_run``, ``first_exit_code``,

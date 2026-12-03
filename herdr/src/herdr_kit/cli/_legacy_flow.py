@@ -75,6 +75,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from herdr_kit.adapters.atomic_file import write_atomic
 from herdr_kit.adapters.flow_config_file import DEFAULT_CONFIG_PATH, load_flow_config
 from herdr_kit.adapters.fs_flow_state import FilesystemFlowState
 from herdr_kit.adapters.herdr_cli import HerdrCli
@@ -91,8 +92,15 @@ from herdr_kit.cli.exit_codes import (
 from herdr_kit.cli.flow_wait import add_wait_parser
 from herdr_kit.flow.application.onboarding import DeveloperOnboarding
 from herdr_kit.flow.domain.config import DEFAULT_TIMEOUT_MS, ROLE_RE, FlowConfig
+from herdr_kit.flow.domain.delivery import (
+    DeliveryIssue,
+    ObservedPr,
+    branch_key_message,
+    check_delivery,
+)
 from herdr_kit.flow.domain.errors import AgentSuffixInUseError, AlreadyArmedError, FlowError
 from herdr_kit.flow.domain.flow_key import MAX_AGENT_NAME, FlowKey, resolve_agents, slugify  # noqa: F401
+from herdr_kit.flow.domain.impossible import CapReport, render_impossible
 
 # MAX_AGENT_NAME and slugify stay importable from here for callers of the legacy surface.
 from herdr_kit.shared.ports.herdr import HerdrClient, HerdrError, Pane, Worktree
@@ -319,6 +327,8 @@ def reset_state(state: RepoState) -> tuple[int, Path | None]:
         moved = target
     state.set_round(0)
     state.set_reviewed_round(-1)
+    state.clear_delivery_issue()
+    state.delivery_accepted_file.unlink(missing_ok=True)
     return len(files), moved
 
 
@@ -334,7 +344,43 @@ def notify_cap(state: RepoState, repo: dict, round_number: int) -> None:
         f"{round_number}/{repo['max_rounds']} rondas con hallazgos sin cerrar. "
         f"Revisá {state.inbox} y decidí vos."
     )
+    detail = write_impossible(state, repo, round_number)
+    if detail is not None:
+        body += f" Detalle en {detail}."
     HERDR.notify(title, body)
+
+
+def write_impossible(state: RepoState, repo: dict, round_number: int) -> Path | None:
+    """Leave `<state>/<key>/IMPOSSIBLE.md` (local only, metadata and names, secrets masked).
+
+    Best effort: the cap notification is the safety property and must go out regardless,
+    so any state that cannot be read or written yields ``None`` and a warning on stderr.
+    """
+    try:
+        return _write_impossible(state, repo, round_number)
+    except (OSError, KeyError) as exc:
+        print(f"herdr-flow: no pude escribir IMPOSSIBLE.md: {exc!r}", file=sys.stderr)
+        return None
+
+
+def _write_impossible(state: RepoState, repo: dict, round_number: int) -> Path:
+    processed = state.processed_hash()
+    roles = list(repo["gates"])
+    verdicts = tuple(
+        (role, state.verdict(role, processed) if processed else None) for role in roles
+    )
+    task = state.task_file
+    report = CapReport(
+        key=repo["name"], repo=repo.get("base") or repo["name"], round=round_number,
+        max_rounds=repo["max_rounds"], at=datetime.now(timezone.utc).astimezone().isoformat(),
+        diff_hash=processed, verdicts=verdicts,
+        pending=tuple(path.name for path in state.pending()),
+        task_path=str(task) if task.exists() else None, inbox=str(state.inbox),
+        archive=str(state.archive), watch_log=str(state.watch_log),
+    )
+    path = state.root / "IMPOSSIBLE.md"
+    write_atomic(path, render_impossible(report))
+    return path
 
 
 # --------------------------------------------------------------------------- #
@@ -376,6 +422,7 @@ def cmd_post(args: argparse.Namespace) -> int:
 
     state = RepoState(args.state_dir, args.repo)
     state.ensure()
+    state.record_event(args.role, "post", "ok", state.round())
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     base = f"{args.role}-{stamp}"
     seq = 1
@@ -440,6 +487,7 @@ def cmd_drain(args: argparse.Namespace) -> int:
 
     current = state.round()
     if current >= repo["max_rounds"]:
+        state.record_event("flow", "cap", "capped", current)
         notify_cap(state, repo, current)
         print(
             f"{args.repo}: tope de rondas ({current}/{repo['max_rounds']}). "
@@ -470,11 +518,13 @@ def cmd_drain(args: argparse.Namespace) -> int:
         outcome = HERDR.prompt_agent(repo["worker"], prompt, repo["timeout_ms"])
         if not outcome.ok:
             state.set_round(current)
+            state.record_event("flow", "round", "error", round_number)
             print(f"herdr-flow: herdr agent prompt failed: {outcome.detail}", file=sys.stderr)
             print(f"{args.repo}: ronda revertida a {current}, hallazgos intactos", file=sys.stderr)
             return EXIT_HERDR
 
         target = archive_findings(state, files, round_number)
+        state.record_event("flow", "round", "sent", round_number)
         print(
             f"{args.repo}: ronda {round_number}/{repo['max_rounds']} enviada a "
             f"{repo['worker']} ({len(files)} hallazgo(s) archivados en {target})"
@@ -555,6 +605,7 @@ def cmd_verdict(args: argparse.Namespace) -> int:
     state.verdict_dir.mkdir(parents=True, exist_ok=True)
     verdict = "pass" if args.passed else "fail"
     (state.verdict_dir / f"{args.role}.{args.diff_hash}").write_text(verdict + "\n", encoding="utf-8")
+    state.record_event(args.role, "verdict", verdict, state.round())
     print(f"{args.repo}: {args.role} -> {verdict} @ {args.diff_hash}")
     return EXIT_OK
 
@@ -915,6 +966,73 @@ def delivery_prompt(config: dict, repo: dict, state: RepoState, diff_hash: str,
     return "\n".join(lines)
 
 
+def delivery_issue_for(config: dict, repo: dict, state: RepoState, pr: dict) -> DeliveryIssue | None:
+    """Apply the delivery rules to a PR `flow_pr` found (reads its title only when needed)."""
+    key = commit_key(config, repo, read_text(state.branch_file) or "")
+    url = pr.get("url") or ""
+    pr_state = pr.get("state") or ""
+    title = None
+    if key and pr_state == "OPEN":
+        info = gh_json(flow_dir(state, repo), "pr", "view", url, "--json", "title")
+        title = info.get("title") if info else None
+    return check_delivery(repo["name"], ObservedPr(url, pr_state, title), key,
+                          state.accepted_delivery())
+
+
+def check_awaited_delivery(config: dict, repo: dict, state: RepoState, log) -> None:
+    """The flow asked for a delivery: accept the PR only if it is OPEN and carries the key."""
+    sync_flow_branch(state)
+    pr = flow_pr(state, repo)
+    if pr:
+        settle_delivery(config, repo, state, pr, log)
+
+
+def settle_delivery(config: dict, repo: dict, state: RepoState, pr: dict, log) -> None:
+    """Accept `pr` as the delivery, or keep the flow awaiting with the reason recorded.
+
+    The awaiting marker stays while there is an issue, so the watcher re-checks the PR
+    every cycle and accepts it once it is fixed.
+    """
+    issue = delivery_issue_for(config, repo, state, pr)
+    if issue is None:
+        state.awaiting_file.unlink(missing_ok=True)
+        state.clear_delivery_issue()
+        log(f"entrega: PR {pr.get('url')} estado={pr.get('state')}")
+        state.record_event("flow", "delivery", "accepted", state.round())
+        return
+    state.awaiting_file.write_text("1\n")
+    if state.save_delivery_issue(issue.message):
+        state.record_event("flow", "delivery", "issue", state.round())
+        log(f"entrega bloqueada ({issue.code}): {issue.message}")
+        if issue.notify:
+            try:
+                HERDR.notify(f"herdr-flow: {repo['name']} entrega bloqueada", issue.message)
+            except HerdrError as exc:
+                log(f"no pude notificar la entrega bloqueada: {exc}")
+
+
+def cmd_accept_delivery(args: argparse.Namespace) -> int:
+    """The owner confirms the PR the flow found (e.g. one they merged themselves)."""
+    config = load_config(args.config)
+    resolve_flow(config, args.repo, args.state_dir)
+    state = RepoState(args.state_dir, args.repo)
+    url = state.pr_url()
+    if not url:
+        raise FlowError(
+            f"{args.repo}: no PR is known yet, nothing to accept. Wait until the developer "
+            "opens it (herdr-flow wait <key> --until pr)."
+        )
+    if state.delivery_issue() is None and not state.awaiting_pr():
+        raise FlowError(
+            f"{args.repo}: no delivery is pending for {url}, nothing to accept. "
+            "accept-delivery only confirms a PR the flow refused (see herdr-flow wait <key>)."
+        )
+    state.accept_delivery(url)
+    state.record_event("owner", "accept-delivery", "accepted")
+    print(f"{args.repo}: entrega aceptada, PR {url}")
+    return EXIT_OK
+
+
 def unit_name(key: str) -> str:
     return "herdr-flow-watch-" + re.sub(r"[^A-Za-z0-9]+", "-", key).strip("-")
 
@@ -1026,11 +1144,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             stable_since, stable_key = None, None
             continue
         if awaiting.exists():
-            sync_flow_branch(state)
-            pr = flow_pr(state, repo)
-            if pr:
-                awaiting.unlink(missing_ok=True)
-                log(f"entrega: PR {pr.get('url')} estado={pr.get('state')}")
+            check_awaited_delivery(config, repo, state, log)
         first = onboarding.claim_first_message(DEVELOPER_CONTRACT.format(key=args.repo))
         if first is not None:
             tell_worker(first)
@@ -1103,8 +1217,12 @@ def deliver(args, repo, state, diff_hash, log, tell_worker, preface: str = "",
     stacked = STACKED_MARKER in text  # the developer ends on a new branch: follow it
     if not pr or stacked:
         state.awaiting_file.write_text("1\n")
-    log(f"entrega: PR {pr.get('url') if pr else 'todavía no (lo sigo esperando)'} "
-        f"estado={pr.get('state') if pr else '-'}")
+        state.record_event("flow", "delivery", "asked", state.round())
+        log(f"entrega: PR {pr.get('url') if pr else 'todavía no (lo sigo esperando)'} "
+            f"estado={pr.get('state') if pr else '-'}")
+        return
+    # The PR already exists: it gets the same delivery checks as one found later.
+    settle_delivery(config, repo, state, pr, log)
 
 
 def _agent_status(name: str) -> str | None:
@@ -1124,6 +1242,7 @@ def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_work
     stuck = [role for role in roles if _agent_status(repo["gates"][role]) == "blocked"]
     if stuck:
         state.processed_file.write_text(diff_hash + "\n")
+        state.record_event("flow", "review", "blocked", current)
         log(f"gate(s) {stuck} bloqueados esperando a un humano: aviso y no sigo con este diff")
         HERDR.notify(f"herdr-flow: {repo['name']} gate bloqueado",
                      f"{', '.join(stuck)} espera tu confirmación en su panel. "
@@ -1137,6 +1256,9 @@ def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_work
     # did on approval). `wait` needs it to tell a capped final round from a drain to it.
     state.set_reviewed_round(current)
     verdicts = verdicts_for(state, roles, diff_hash)
+    state.record_event(
+        "flow", "review", "pass" if all(v == "pass" for v in verdicts.values()) else "fail", current
+    )
     log(f"veredictos {verdicts} pendientes={len(state.pending())}")
     for role, verdict in verdicts.items():
         if verdict is None:
@@ -1175,6 +1297,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
     repo = resolve_flow(config, args.repo, args.state_dir)
     state = RepoState(args.state_dir, args.repo)
     count, moved = reset_state(state)
+    state.record_event("owner", "reset", "ok")
     suffix = f", {count} hallazgo(s) archivados en {moved}" if moved else ""
     print(f"{args.repo}: ronda 0/{repo['max_rounds']}{suffix}")
     return EXIT_OK
@@ -1249,6 +1372,16 @@ def parse_key(key: str) -> dict:
         "branch": parsed.branch,
         "instance": parsed.instance,
     }
+
+
+def require_branch_key(config: dict, target: dict) -> None:
+    """`arm` on a repo with a `commit_key_prefix` refuses a branch without that card key."""
+    branch = target.get("branch")
+    if not branch:
+        return
+    prefix = (repo_entry(config, target).get("commit_key_prefix") or "").strip().upper()
+    if prefix and commit_key(config, target, branch) is None:
+        raise FlowError(branch_key_message(target["base"], branch, prefix))
 
 
 def split_key(key: str) -> tuple[str, str, str]:
@@ -1609,6 +1742,7 @@ def arm_task(target: dict, args: argparse.Namespace) -> str | None:
 def cmd_arm(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     target = arm_target(config, args.name, args.state_dir, args.agent_suffix)
+    require_branch_key(config, target)
     task = arm_task(target, args)
     if args.agent_suffix is not None:
         holder = suffix_holder(config, args.state_dir, target, args.agent_suffix)
@@ -1707,6 +1841,7 @@ def cmd_arm(args: argparse.Namespace) -> int:
         print(f"  - orquestador: brief entregado a {target['orchestrator']}")
     if target.get("base") and target.get("path"):
         record_flow(args.state_dir, target["name"], target["path"], args.base, task)
+        RepoState(args.state_dir, target["name"]).record_event("owner", "arm", "ok")
     return EXIT_OK
 
 
@@ -1870,6 +2005,12 @@ def build_parser() -> argparse.ArgumentParser:
     watch = sub.add_parser("watch", help="per-flow loop: auto review + drain (started by arm)")
     watch.add_argument("repo")
     watch.set_defaults(func=cmd_watch)
+
+    accept = sub.add_parser(
+        "accept-delivery", help="confirm the PR the flow found as its delivery (e.g. one you merged)"
+    )
+    accept.add_argument("repo")
+    accept.set_defaults(func=cmd_accept_delivery)
 
     add_wait_parser(sub)
 
