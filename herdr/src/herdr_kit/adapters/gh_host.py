@@ -1,7 +1,8 @@
 """GitHost over the GitHub CLI.
 
 ``pr_head`` reads a PR (``gh pr view <url> --json
-headRefName,baseRefName,state,headRefOid``, read-only). ``comment`` posts with
+headRefName,baseRefName,state,headRefOid``, read-only). ``merged_pr_titles`` lists merged
+PR titles (``gh pr list``, read-only, for the report's revert rate). ``comment`` posts with
 ``gh pr comment <url> --body-file <file>``: the body goes through a temporary file
 (never the command line) that is removed once ``gh`` returns; used only when the owner
 asks for PR comments (``--comment-prs``).
@@ -53,6 +54,34 @@ class GhCliHost:
         if not isinstance(oid, str) or not _OID.fullmatch(oid):
             raise GitHostError(f"gh pr view {pr_url}: no head commit")
         return PrHead(head, base, state, oid)
+
+    def merged_pr_titles(self, repo: str | None, limit: int, cwd: str | None = None) -> list[str]:
+        """Titles of the newest ``limit`` merged PRs (``gh pr list``, read-only), newest first.
+
+        ``repo`` is ``OWNER/REPO``; ``None`` means the repository of ``cwd``.
+        Raises :class:`GitHostError`."""
+        argv = [
+            self._executable,
+            *("pr", "list", "--state", "merged", "--limit", str(limit), "--json", "title"),
+        ]
+        if repo:
+            argv += ["--repo", repo]
+        try:
+            result = self._runner(argv, cwd=cwd, timeout_s=VIEW_TIMEOUT_S)
+        except FileNotFoundError as exc:
+            raise GitHostError(f"gh not found: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise GitHostError(f"gh pr list timed out after {VIEW_TIMEOUT_S:g}s") from exc
+        if result.returncode != 0:
+            raise GitHostError(f"gh pr list: {_detail(result)}")
+        try:
+            rows = json.loads(result.stdout)
+            titles = [row["title"] for row in rows]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GitHostError(f"gh pr list: unexpected output: {exc}") from exc
+        if not all(isinstance(title, str) for title in titles):
+            raise GitHostError("gh pr list: unexpected output: a title is not text")
+        return titles
 
     def comment(self, pr_url: str, body: str) -> None:
         fd, name = tempfile.mkstemp(prefix="herdr-orq-comment-", suffix=".md")

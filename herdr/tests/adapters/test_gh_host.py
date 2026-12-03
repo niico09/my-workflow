@@ -103,3 +103,30 @@ def test_pr_head_reads_head_base_and_state_read_only() -> None:
 def test_pr_head_failures_are_git_host_errors(runner: FakeCommandRunner, message: str) -> None:
     with pytest.raises(GitHostError, match=message):
         GhCliHost(runner).pr_head(URL)
+
+
+def test_merged_pr_titles_lists_titles_read_only_in_the_given_repo() -> None:
+    fake = FakeCommandRunner(ProcessResult(0, '[{"title": "a"}, {"title": "Revert \\"a\\""}]', ""))
+
+    titles = GhCliHost(fake).merged_pr_titles("acme/be", 50, "/work")
+
+    assert titles == ["a", 'Revert "a"']
+    call = fake.calls[0]
+    assert call.argv[:4] == ["gh", "pr", "list", "--state"]
+    assert call.argv[4:6] == ["merged", "--limit"]
+    assert call.argv[-2:] == ["--repo", "acme/be"]
+    assert call.cwd == "/work"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        ProcessResult(1, "", "gh: not logged in\n"),
+        ProcessResult(0, "not json", ""),
+        ProcessResult(0, '[{"name": "x"}]', ""),
+        ProcessResult(0, '[{"title": 3}]', ""),
+    ],
+)
+def test_merged_pr_titles_failures_are_git_host_errors(result: ProcessResult) -> None:
+    with pytest.raises(GitHostError):
+        GhCliHost(FakeCommandRunner(result)).merged_pr_titles(None, 10)

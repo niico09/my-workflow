@@ -147,3 +147,15 @@ def test_the_report_is_written_next_to_the_state(tmp_path: Path) -> None:
 
     assert path == str(tmp_path / ".herdr" / "runs" / str(run_id) / "report.md")
     assert (tmp_path / ".herdr" / "runs" / str(run_id) / "report.md").read_text() == "# QA Run\n"
+
+
+def test_write_impossible_puts_the_file_under_the_run_and_returns_its_path(tmp_path: Path) -> None:
+    store = FilesystemRunStore(tmp_path)
+    created = state()
+    store.create(created)
+
+    path = store.write_impossible(created.run_id, "t1", "# IMPOSSIBLE\n")
+
+    expected = tmp_path / ".herdr" / "runs" / str(created.run_id) / "IMPOSSIBLE" / "t1.md"
+    assert path == str(expected)
+    assert expected.read_text(encoding="utf-8") == "# IMPOSSIBLE\n"

@@ -33,6 +33,10 @@ class FlowProgress(Protocol):
         """Whether a delivery was requested and its pull request is not seen yet."""
         ...
 
+    def delivery_issue(self) -> str | None:
+        """Why the discovered PR is not accepted as the delivery yet, ``None`` when it is."""
+        ...
+
     def processed_hash(self) -> str | None:
         """Hash of the last diff the review cycle finished with."""
         ...

@@ -48,6 +48,7 @@ class WaitResult:
     max_rounds: int
     pr_url: str | None
     elapsed_s: float
+    delivery_issue: str | None = None
 
 
 class FlowWaiter:
@@ -72,6 +73,7 @@ class FlowWaiter:
             awaiting_pr=self._progress.awaiting_pr(),
             processed_hash=processed,
             verdicts=verdicts,
+            delivery_issue=self._progress.delivery_issue(),
         )
 
     def wait(self, request: WaitRequest) -> WaitResult:
@@ -91,6 +93,7 @@ class FlowWaiter:
                     max_rounds=snapshot.max_rounds,
                     pr_url=snapshot.pr_url,
                     elapsed_s=elapsed,
+                    delivery_issue=snapshot.delivery_issue,
                 )
             delay = request.poll_s
             if request.timeout_s is not None:

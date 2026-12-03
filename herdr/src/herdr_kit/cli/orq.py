@@ -709,7 +709,7 @@ def _show(command: _Command) -> int:
 
 
 def _report(command: _Command) -> int:
-    return run_report(command.store, command.args)
+    return run_report(command.store, command.args, environ=command.deps.environ)
 
 
 def _list(command: _Command) -> int:

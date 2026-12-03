@@ -4,7 +4,8 @@ Exit codes: 0 the target was reached, 3 the round cap was reached while waiting 
 ``pr`` or ``approved``, 7 the timeout expired, 1 usage or configuration error.
 With ``--json`` stdout is exactly one JSON object with ``key``, ``until``, ``state``
 (``reached``, ``capped`` or ``timeout``), ``pr_url`` (only when the flow has one),
-``round`` and ``elapsed_s``.
+``round``, ``elapsed_s`` and, when the PR was found but not accepted as the delivery,
+``delivery_issue`` (what to run to fix it).
 """
 
 from __future__ import annotations
@@ -89,6 +90,8 @@ def render_json(result: WaitResult) -> str:
     if result.pr_url is not None:
         payload["pr_url"] = result.pr_url
     payload["round"] = result.round
+    if result.delivery_issue is not None:
+        payload["delivery_issue"] = result.delivery_issue
     payload["elapsed_s"] = round(result.elapsed_s, 3)
     return json.dumps(payload, ensure_ascii=False)
 
@@ -98,4 +101,7 @@ def render_text(result: WaitResult) -> str:
         f"{result.key}: {result.state.value} (until {result.target.value}), "
         f"round {result.round}/{result.max_rounds}"
     )
-    return f"{line}, PR {result.pr_url}" if result.pr_url else line
+    line = f"{line}, PR {result.pr_url}" if result.pr_url else line
+    if result.delivery_issue:
+        line = f"{line}\n  delivery not accepted: {result.delivery_issue}"
+    return line

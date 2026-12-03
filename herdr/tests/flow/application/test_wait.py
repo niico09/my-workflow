@@ -34,6 +34,7 @@ class ScriptedProgress:
     pending: int = 0
     pr: str | None = None
     awaiting: bool = False
+    issue: str | None = None
     processed: str | None = None
     verdicts: dict[tuple[str, str], str] = field(default_factory=dict)
     pr_after_sleeps: int | None = None
@@ -54,6 +55,9 @@ class ScriptedProgress:
 
     def awaiting_pr(self) -> bool:
         return self.awaiting
+
+    def delivery_issue(self) -> str | None:
+        return self.issue
 
     def processed_hash(self) -> str | None:
         return self.processed
@@ -165,3 +169,13 @@ def test_request_validates_its_durations(
 ) -> None:
     with pytest.raises(FlowError, match=message):
         WaitRequest("k", WaitTarget.PR, (), 2, timeout_s=timeout_s, poll_s=poll_s)
+
+
+def test_wait_until_pr_does_not_reach_while_the_pr_is_not_accepted_as_the_delivery() -> None:
+    clock = FakeClock()
+    progress = ScriptedProgress(clock, pr="https://example.invalid/pr/7", issue="sin key")
+
+    result = FlowWaiter(progress, clock).wait(request(WaitTarget.PR, timeout_s=0))
+
+    assert result.state is WaitState.TIMEOUT
+    assert result.delivery_issue == "sin key"

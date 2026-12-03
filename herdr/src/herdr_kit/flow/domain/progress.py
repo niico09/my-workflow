@@ -2,7 +2,8 @@
 
 Three milestones a caller (an orchestrator, a script) can wait on:
 
-* ``pr``: the flow's pull request is known and no delivery is still pending;
+* ``pr``: the flow's pull request is known, no delivery is still pending and the PR
+  passed the delivery checks (open, card key in its title);
 * ``approved``: every configured gate passed the last processed diff and the inbox
   is empty (a repo without gates is approved once a diff was processed);
 * ``capped``: the final round was reviewed and still has findings, so the relay has
@@ -46,9 +47,11 @@ class FlowSnapshot:
     processed_hash: str | None
     verdicts: tuple[tuple[str, str | None], ...]
     """``(gate role, verdict on processed_hash)`` for every configured gate."""
+    delivery_issue: str | None = None
+    """Why the discovered PR is not accepted as the delivery yet (see ``delivery``)."""
 
     def has_pr(self) -> bool:
-        return self.pr_url is not None and not self.awaiting_pr
+        return self.pr_url is not None and not self.awaiting_pr and self.delivery_issue is None
 
     def is_approved(self) -> bool:
         return (

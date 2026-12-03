@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,15 +19,17 @@ from support.orchestration_fakes import (
 )
 
 from herdr_kit.adapters.flow_config_file import load_optional_flow_config
+from herdr_kit.adapters.fs_flow_state import FilesystemFlowStore
 from herdr_kit.adapters.fs_run_store import FilesystemRunStore
 from herdr_kit.cli.exit_codes import EXIT_OK, EXIT_USAGE
 from herdr_kit.cli.orq import OrqDependencies, main
-from herdr_kit.cli.orq_report import fmt_duration, fmt_rate
+from herdr_kit.cli.orq_report import MergedTitles, fmt_duration, fmt_rate, run_report
 from herdr_kit.orchestration.domain.journal import JournalEntry
 from herdr_kit.orchestration.domain.run import RunId, RunPhase, RunState, TaskRecord
 from herdr_kit.orchestration.domain.run_report import Rate
 from herdr_kit.orchestration.domain.schedule import TaskStatus
 from herdr_kit.planning.domain.plan import Plan, PlannedTask
+from herdr_kit.verification.application.ports import GitHostError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -350,3 +353,164 @@ def test_report_json_and_aggregate_carry_the_new_events(
     assert run["usage"]["by_role"]["planner"]["cost_usd"] == 0.12
     assert document["aggregate"]["agents"]["cost_usd_total"] == 0.12
     assert document["aggregate"]["planning"]["repaired"]["count"] == 1
+
+
+def write_flow_log(root: Path) -> None:
+    store = FilesystemFlowStore(root)
+    flow = store.for_key("demo@feat")
+    flow.record_event("owner", "arm", "ok")
+    flow.record_event("flow", "round", "sent", 1)
+    flow.record_event("flow", "round", "sent", 2)
+    flow.record_event("flow", "cap", "capped", 2)
+    flow.record_event("flow", "delivery", "asked", 2)
+    (flow.root / "inbox").mkdir(parents=True)
+    (flow.root / "inbox" / "review-1.md").write_text("PRIVATE finding text", encoding="utf-8")
+
+
+def test_report_counts_flow_events_only_when_asked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(tmp_path, "uno", 0)
+    write_flow_log(tmp_path / "flows")
+
+    assert report(tmp_path, "--json") == EXIT_OK
+    assert "flows" not in json.loads(capsys.readouterr().out)
+
+    state = str(tmp_path / "flows")
+    assert report(tmp_path, "--json", "--flows", "--flow-state-dir", state) == EXIT_OK
+    document = json.loads(capsys.readouterr().out)
+    assert document["flows"] == {
+        "flows": 1,
+        "events": 5,
+        "rounds_sent": 2,
+        "caps": 1,
+        "deliveries_asked": 1,
+        "deliveries_blocked": 0,
+        "deliveries_accepted": 0,
+        "owner_actions": 1,
+    }
+
+
+def test_report_text_shows_the_flow_counts_and_nothing_from_the_flow_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(tmp_path, "uno", 0)
+    write_flow_log(tmp_path / "flows")
+
+    assert (
+        report(tmp_path, "--all", "--flows", "--flow-state-dir", str(tmp_path / "flows")) == EXIT_OK
+    )
+
+    out = capsys.readouterr().out
+    assert "flows (1 with events, 5 events; counts only):" in out
+    assert "correction rounds sent: 2   round caps: 1" in out
+    assert "PRIVATE" not in out
+    assert "demo@feat" not in out
+
+
+def test_report_flows_without_any_flow_state_is_all_zeros(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(tmp_path, "uno", 0)
+
+    assert (
+        report(tmp_path, "--json", "--flows", "--flow-state-dir", str(tmp_path / "none")) == EXIT_OK
+    )
+
+    assert json.loads(capsys.readouterr().out)["flows"]["events"] == 0
+
+
+def fake_titles(titles: list[str], seen: list[tuple[str | None, int, str | None]]) -> MergedTitles:
+    def fetch(repo: str | None, limit: int, cwd: str | None) -> list[str]:
+        seen.append((repo, limit, cwd))
+        return titles
+
+    return fetch
+
+
+def report_args(**changes: object) -> argparse.Namespace:
+    base = {
+        "run_id": None,
+        "all": True,
+        "last": None,
+        "json": True,
+        "flows": False,
+        "flow_state_dir": None,
+        "with_reverts": False,
+        "reverts_repo": None,
+        "parent": ".",
+    }
+    return argparse.Namespace(**(base | changes))
+
+
+def test_without_the_flag_gh_is_never_called_and_no_reverts_appear(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(tmp_path, "uno", 0)
+    seen: list[tuple[str | None, int, str | None]] = []
+
+    run_report(FilesystemRunStore(tmp_path), report_args(), merged_titles=fake_titles([], seen))
+
+    assert seen == []
+    assert "reverts" not in json.loads(capsys.readouterr().out)
+
+
+def test_with_reverts_prints_the_rate_and_no_titles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(tmp_path, "uno", 0)
+    seen: list[tuple[str | None, int, str | None]] = []
+    titles = ['Revert "feat: private thing"', "feat: private thing", "fix: a", "fix: b"]
+    store = FilesystemRunStore(tmp_path)
+
+    run_report(
+        store,
+        report_args(with_reverts=True, reverts_repo="acme/be", parent=str(tmp_path)),
+        merged_titles=fake_titles(titles, seen),
+    )
+
+    out = capsys.readouterr().out
+    assert seen == [("acme/be", 100, str(tmp_path))]
+    assert json.loads(out)["reverts"] == {
+        "window": 100,
+        "reverted": 1,
+        "merged": 3,
+        "rate": 0.3333,
+        "error": None,
+    }
+    assert "private" not in out
+
+    run_report(
+        store,
+        report_args(with_reverts=True, json=False),
+        merged_titles=fake_titles(titles, seen),
+    )
+    assert "revert rate: 1/3 (33%) of the newest 100 merged PRs" in capsys.readouterr().out
+
+
+def test_a_gh_failure_prints_n_d_and_the_report_still_succeeds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(tmp_path, "uno", 0)
+
+    def broken(_repo: str | None, _limit: int, _cwd: str | None) -> list[str]:
+        raise GitHostError("gh pr list: not logged in\nsecond line")
+
+    code = run_report(
+        FilesystemRunStore(tmp_path),
+        report_args(with_reverts=True, json=False),
+        merged_titles=broken,
+    )
+
+    out = capsys.readouterr().out
+    assert code == EXIT_OK
+    assert "revert rate: n/d (gh pr list: not logged in)" in out
+    assert "second line" not in out
+
+
+def test_the_cli_accepts_the_flags_and_runs_nothing_else_without_them(tmp_path: Path) -> None:
+    write_run(tmp_path, "uno", 0)
+
+    assert report(tmp_path, "--all") == EXIT_OK
+    with pytest.raises(SystemExit):
+        report(tmp_path, "--reverts-repo")

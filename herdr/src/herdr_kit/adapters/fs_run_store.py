@@ -3,7 +3,8 @@
 Layout of ``<parent>/.herdr/runs/<run-id>/``: ``state.json`` and ``plan.json`` (both
 replaced atomically), ``contract.md`` and ``tasks/<task-id>.md`` (derived from the plan
 for the developer agents), ``events.jsonl`` (append-only journal) and, once verified,
-``report.md`` with its ``evidence/`` folder.
+``report.md`` with its ``evidence/`` folder; ``IMPOSSIBLE/<task>.md`` for each task whose
+flow hit its round cap.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ TASKS_DIR = "tasks"
 EVENTS_FILE = "events.jsonl"
 REPORT_FILE = "report.md"
 EVIDENCE_DIR = "evidence"
+IMPOSSIBLE_DIR = "IMPOSSIBLE"
 
 
 def _dump(document: object) -> str:
@@ -65,6 +67,11 @@ class FilesystemRunStore:
             return RunState.from_document(json.loads(raw))
         except json.JSONDecodeError as exc:
             raise RunStateFormatError(f"{path}: invalid JSON: {exc}") from exc
+
+    def write_impossible(self, run_id: RunId, task_id: str, text: str) -> str:
+        path = self.run_dir(run_id) / IMPOSSIBLE_DIR / f"{task_id}.md"
+        write_atomic(path, text)
+        return str(path)
 
     def write_report(self, run_id: RunId, text: str) -> str:
         path = self.run_dir(run_id) / REPORT_FILE

@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from herdr_kit.adapters.fs_flow_state import FilesystemFlowState, FilesystemFlowStore
+from herdr_kit.adapters.fs_flow_state import (
+    FilesystemFlowState,
+    FilesystemFlowStore,
+    read_flow_events,
+)
 from herdr_kit.flow.domain.errors import CorruptStateError
 
 if TYPE_CHECKING:
@@ -101,3 +105,52 @@ def test_a_key_with_a_slash_nests_directories(tmp_path: Path) -> None:
     state = FilesystemFlowStore(tmp_path).for_key("demo@feat/x")
 
     assert state.root == tmp_path / "demo@feat" / "x"
+
+
+def test_a_delivery_issue_is_recorded_once_and_cleared_by_accepting_the_pr(
+    state: FilesystemFlowState,
+) -> None:
+    state.awaiting_file.parent.mkdir(parents=True, exist_ok=True)
+    state.awaiting_file.write_text("1\n", encoding="utf-8")
+
+    assert state.delivery_issue() is None
+    assert state.save_delivery_issue("falta la key") is True
+    assert state.save_delivery_issue("falta la key") is False
+    assert state.delivery_issue() == "falta la key"
+
+    state.accept_delivery("https://example.invalid/pr/1")
+
+    assert state.accepted_delivery() == "https://example.invalid/pr/1"
+    assert state.delivery_issue() is None
+    assert not state.awaiting_pr()
+
+
+def test_events_are_appended_and_read_back_in_order(state: FilesystemFlowState) -> None:
+    state.record_event("flow", "round", "sent", 1)
+    state.record_event("owner", "reset", "ok")
+
+    assert [(e.actor, e.action, e.result, e.round) for e in state.events()] == [
+        ("flow", "round", "sent", 1),
+        ("owner", "reset", "ok", None),
+    ]
+
+
+def test_a_foreign_line_in_the_event_file_is_ignored(state: FilesystemFlowState) -> None:
+    state.record_event("flow", "round", "sent", 1)
+    with state.events_file.open("a", encoding="utf-8") as handle:
+        handle.write("garbage\n")
+    state.record_event("flow", "cap", "capped", 2)
+
+    assert [e.action for e in state.events()] == ["round", "cap"]
+
+
+def test_read_flow_events_collects_every_flow_including_nested_keys(tmp_path: Path) -> None:
+    store = FilesystemFlowStore(tmp_path)
+    store.for_key("demo@a").record_event("flow", "round", "sent", 1)
+    store.for_key("demo/nested").record_event("owner", "arm", "ok")
+    store.for_key("quiet").ensure()
+
+    logs = read_flow_events(tmp_path)
+
+    assert sorted(logs) == ["demo/nested", "demo@a"]
+    assert read_flow_events(tmp_path / "missing") == {}

@@ -37,6 +37,7 @@ from herdr_kit.orchestration.application.ports import (
     FlowGatewayError,
     FlowState,
 )
+from herdr_kit.orchestration.domain.impossible import render_task_impossible
 from herdr_kit.orchestration.domain.journal import JournalEntry
 from herdr_kit.orchestration.domain.run import RunEvent, RunPhase, TaskRecord
 from herdr_kit.orchestration.domain.schedule import (
@@ -249,6 +250,7 @@ class DispatchRun:
             case FlowState.CAPPED:
                 detail = f"round cap reached (round {status.round}): a human decides"
                 self._notify(f"herdr-orq: task {task_id} capped", f"{record.flow_key}: {detail}")
+                self._write_impossible(state, task_id, record, status.round)
                 return _with(record, TaskStatus.CAPPED, detail=detail)
             case FlowState.DEVELOPING:
                 return record
@@ -359,6 +361,27 @@ class DispatchRun:
         if after.detail and after.status is not before.status:
             detail["detail"] = after.detail
         self._journal(state, "task_status", detail)
+
+    def _write_impossible(
+        self, state: RunState, task_id: str, record: TaskRecord, round_number: int
+    ) -> None:
+        """Leave ``runs/<id>/IMPOSSIBLE/<task>.md`` for a capped task; never fails the run."""
+        plan = self._store.load_plan(state.run_id)
+        text = render_task_impossible(
+            run_id=str(state.run_id),
+            task_id=task_id,
+            task=plan.task(task_id) if plan else None,
+            flow_key=record.flow_key or "",
+            round_number=round_number,
+            task_file=self._store.task_file(state.run_id, task_id),
+            at=self._wall.now().isoformat(),
+        )
+        try:
+            path = self._store.write_impossible(state.run_id, task_id, text)
+        except OSError as exc:
+            _log.warning("herdr-orq: could not write IMPOSSIBLE for %s: %s", task_id, exc)
+            return
+        self._journal(state, "impossible", {"task": task_id, "path": path})
 
     def _journal(self, state: RunState, kind: str, detail: dict[str, str]) -> None:
         entry = JournalEntry(self._wall.now().isoformat(), kind, detail)

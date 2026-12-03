@@ -496,3 +496,37 @@ def test_a_resumed_dispatcher_continues_from_the_journal_instead_of_repeating_it
         ("1", "no"),
         ("1", "yes"),
     ]
+
+
+def test_a_capped_task_leaves_an_impossible_file_in_the_run_and_journals_it() -> None:
+    flows = FakeFlowGateway(polls={T1: [CAPPED], T2: [pr("u2")]})
+    use_case, store, _, _ = make(flows)
+    state = planned_run(store, CONTRACT_FIRST)
+
+    final = use_case.run(state)
+
+    text = store.impossible[(final.run_id, "t1")]
+    assert text.startswith(f"# IMPOSSIBLE: tarea t1 de la corrida {final.run_id}")
+    assert "Do t1" in text
+    assert "  - t1 works" in text
+    assert f"/runs/{final.run_id}/tasks/t1.md" in text
+    assert (final.run_id, "t2") not in store.impossible
+    assert "impossible" in store.kinds(final.run_id)
+
+
+def test_a_failing_impossible_write_does_not_change_the_runs_outcome() -> None:
+    flows = FakeFlowGateway(polls={T1: [CAPPED], T2: [pr("u2")]})
+    use_case, store, _, notes = make(flows)
+
+    def broken(_run_id: RunId, _task_id: str, _text: str) -> str:
+        raise OSError("disk full")
+
+    store.write_impossible = broken  # type: ignore[method-assign]
+    state = planned_run(store, CONTRACT_FIRST)
+
+    final = use_case.run(state)
+
+    assert final.phase is RunPhase.FAILED
+    assert final.statuses()["t1"] is TaskStatus.CAPPED
+    assert "impossible" not in store.kinds(final.run_id)
+    assert any("capped" in title for title, _body in notes.sent)
