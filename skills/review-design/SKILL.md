@@ -2,17 +2,17 @@
 name: review-design
 description: Pre-commit review of an uncommitted diff for design and simplicity (SOLID, DRY, KISS, YAGNI, readability, blast radius). Read-only. Used by the herdr-flow review gate.
 ---
-# Review: diseño y simplicidad
+# Review: design and simplicity
 
-Objetivo: SOLO lo no commiteado (staged + unstaged + archivos nuevos). No edites nada.
+Goal: ONLY the uncommitted changes (staged + unstaged + new files). Do not edit anything.
 
-- **SOLID**: responsabilidades mezcladas, módulos que dependen de detalles concretos, interfaces gordas, herencia en vez de composición sin motivo.
-- **DRY**: lógica duplicada que ya existe en el repo. Buscala con `rg` o ast-grep antes de afirmarlo.
-- **KISS / YAGNI**: abstracciones, flags, parámetros o capas sin un segundo uso real; código muerto o especulativo.
-- **Legibilidad**: nombres, funciones largas, anidamiento profundo, comentarios que repiten el código.
-- **Blast radius**: por cada símbolo exportado que cambió, listá sus llamadores (LSP/`rg`) y marcá los que se rompen o cambian de comportamiento sin test.
-- **Consistencia** con las convenciones del repo; no impongas gustos personales.
+- **SOLID**: mixed responsibilities, modules that depend on concrete details, fat interfaces, inheritance instead of composition without a reason.
+- **DRY**: duplicated logic that already exists in the repo. Search for it with `rg` or ast-grep before claiming it.
+- **KISS / YAGNI**: abstractions, flags, parameters, or layers without a real second use; dead or speculative code.
+- **Readability**: names, long functions, deep nesting, comments that restate the code.
+- **Blast radius**: for each exported symbol that changed, list its callers (LSP/`rg`) and mark those that break or change behavior without a test.
+- **Consistency** with the repo's conventions; do not impose personal taste.
 
-Solo hallazgos accionables, con archivo:línea y el cambio más chico que los resuelve.
-Severidad: **major** (complejidad o acoplamiento que va a costar) · **minor** (estilo o legibilidad).
-Veredicto `--pass` si no hay major.
+Only actionable findings, with file:line and the smallest change that fixes them.
+Severity: **major** (complexity or coupling that will be expensive later) · **minor** (style or readability).
+Verdict `--pass` if there is no major.
