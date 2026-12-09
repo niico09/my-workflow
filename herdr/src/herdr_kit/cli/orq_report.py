@@ -129,8 +129,49 @@ def render_activity(activity: FlowActivity) -> str:
             f"  deliveries asked: {activity.deliveries_asked}   "
             f"blocked: {activity.deliveries_blocked}   accepted: {activity.deliveries_accepted}",
             f"  owner actions (arm, reset, accept-delivery): {activity.owner_actions}",
+            *_stage_lines(activity),
+            *_outcome_lines(activity),
         ]
     )
+
+
+def _outcome_lines(activity: FlowActivity) -> list[str]:
+    """The flow outcome evals: review pass rates, the round cap, rounds and valid PRs."""
+    o = activity.outcomes
+    mean_rounds = f"{o.rounds_total / o.flows_with_rounds:.1f}" if o.flows_with_rounds else ND
+    return [
+        f"  reviews passed: {fmt_rate(Rate(o.reviews_passed, o.reviews))}   "
+        f"blocked: {fmt_rate(Rate(o.reviews_blocked, o.reviews))}   "
+        f"gate prompts failed: {fmt_rate(Rate(o.gate_errors, o.gate_calls))}",
+        f"  flows passing their first review: "
+        f"{fmt_rate(Rate(o.flows_first_review_passed, o.flows_reviewed))}",
+        f"  flows that hit the round cap: {fmt_rate(Rate(o.flows_capped, o.flows_reviewed))}   "
+        f"mean rounds (flows with rounds): {mean_rounds}",
+        f"  valid PR delivered: {fmt_rate(Rate(o.flows_delivered, o.flows_asked_delivery))}   "
+        f"PR refused at least once: "
+        f"{fmt_rate(Rate(o.flows_delivery_blocked, o.flows_asked_delivery))}",
+    ]
+
+
+def _seconds_text(ms: float | None) -> str:
+    return ND if ms is None else f"{ms / 1000:.1f}s"
+
+
+def _stage_lines(activity: FlowActivity) -> list[str]:
+    """Latency per stage (only stages with timed events) and the tokens backends reported."""
+    lines = [
+        f"  {stage.action} latency: mean {_seconds_text(stage.mean_ms)}, max "
+        f"{_seconds_text(stage.max_ms)} ({stage.timed}/{stage.events} timed)"
+        for stage in activity.stages
+    ]
+    if activity.input_tokens is None and activity.output_tokens is None:
+        lines.append(f"  tokens: {ND} (no event carried a backend's token count)")
+    else:
+        lines.append(
+            f"  tokens: in {activity.input_tokens if activity.input_tokens is not None else ND}, "
+            f"out {activity.output_tokens if activity.output_tokens is not None else ND}"
+        )
+    return lines
 
 
 def revert_figure(

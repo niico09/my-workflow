@@ -389,17 +389,57 @@ def _phase_durations(
     return spent, last if last is not None and last not in _TERMINAL else None
 
 
+@dataclass(frozen=True, slots=True)
+class TaskRounds:
+    """What a journal says about one task's correction rounds and round caps."""
+
+    capped_count: int = 0
+    """``task_status`` changes to ``capped``."""
+    rounds_at_cap: int | None = None
+    """The highest capped round: ``task_round`` events, else the caps' own text."""
+    rounds: int | None = None
+    """The final ``task_round`` (else its highest), else the round of a cap's text."""
+    rounds_source: str | None = None
+    """``task_round`` (the dedicated event), ``cap_detail`` (a cap's text) or ``None``."""
+
+
+def task_rounds(events: Iterable[JournalEntry]) -> dict[str, TaskRounds]:
+    """Rounds and caps of every task the ``task_status``/``task_round`` events name."""
+    statuses: dict[str, list[Mapping[str, str]]] = {}
+    round_events: dict[str, list[Mapping[str, str]]] = {}
+    for entry in events:
+        task_id = entry.detail.get("task")
+        if entry.kind == "task_status" and task_id:
+            statuses.setdefault(task_id, []).append(entry.detail)
+        elif entry.kind == "task_round" and task_id:
+            round_events.setdefault(task_id, []).append(entry.detail)
+    known: dict[str, TaskRounds] = {}
+    for task_id in dict.fromkeys([*statuses, *round_events]):
+        own_rounds = round_events.get(task_id, [])
+        capped = [d for d in statuses.get(task_id, []) if d.get("to") == "capped"]
+        text_rounds = [
+            int(match.group(1)) for d in capped if (match := _CAP_ROUND.search(d.get("detail", "")))
+        ]
+        event_rounds = [
+            n
+            for d in own_rounds
+            if d.get("state") == _CAPPED and (n := _int(d.get("round"))) is not None
+        ]
+        at_cap = event_rounds or text_rounds
+        rounds, source = _rounds_known(own_rounds, at_cap)
+        known[task_id] = TaskRounds(len(capped), max(at_cap) if at_cap else None, rounds, source)
+    return known
+
+
 def _tasks(
     state: RunState, plan: Plan | None, stamped: Sequence[tuple[datetime, JournalEntry]]
 ) -> tuple[TaskReport, ...]:
     changes: dict[str, list[tuple[datetime, Mapping[str, str]]]] = {}
-    round_events: dict[str, list[Mapping[str, str]]] = {}
     for at, entry in stamped:
         task_id = entry.detail.get("task")
         if entry.kind == "task_status" and task_id:
             changes.setdefault(task_id, []).append((at, entry.detail))
-        elif entry.kind == "task_round" and task_id:
-            round_events.setdefault(task_id, []).append(entry.detail)
+    known = task_rounds(entry for _, entry in stamped)
     planned = {task.id: task for task in plan.tasks} if plan else {}
     ids = list(planned) or list(state.tasks)
     ids += [task_id for task_id in state.tasks if task_id not in ids]
@@ -408,19 +448,7 @@ def _tasks(
         record = state.tasks.get(task_id)
         task = planned.get(task_id)
         seen = changes.get(task_id, [])
-        capped = [detail for _, detail in seen if detail.get("to") == "capped"]
-        text_rounds = [
-            int(match.group(1))
-            for detail in capped
-            if (match := _CAP_ROUND.search(detail.get("detail", "")))
-        ]
-        event_rounds = [
-            n
-            for d in round_events.get(task_id, [])
-            if d.get("state") == _CAPPED and (n := _int(d.get("round"))) is not None
-        ]
-        rounds = event_rounds or text_rounds
-        rounds_known, source = _rounds_known(round_events.get(task_id, []), rounds)
+        rounds = known.get(task_id, TaskRounds())
         armed = next((at for at, d in seen if d.get("to") == "armed"), None)
         opened = next((at for at, d in seen if d.get("to") == "pr_open"), None)
         reports.append(
@@ -431,11 +459,11 @@ def _tasks(
                 status=record.status.value if record else None,
                 flow_key=record.flow_key if record else None,
                 pr_url=record.pr_url if record else None,
-                capped_count=len(capped),
-                rounds_at_cap=max(rounds) if rounds else None,
+                capped_count=rounds.capped_count,
+                rounds_at_cap=rounds.rounds_at_cap,
                 time_to_pr_s=_seconds(armed, opened),
-                rounds=rounds_known,
-                rounds_source=source,
+                rounds=rounds.rounds,
+                rounds_source=rounds.rounds_source,
             )
         )
     return tuple(reports)

@@ -1,0 +1,106 @@
+Write a context digest of the repository `Acme-be` (the current directory) for coding
+agents that will work on it later and must not re-explore it from scratch.
+
+Known so far: kinds backend. Commands:
+- none detected
+
+Explore with read-only tools. Never open, quote or describe files matching
+*.p8, *.pem, *.key, *.p12, *.pfx, *.keystore, *.jks, .env*, *credentials*, *secret*, *service-account*, *serviceaccount*, *firebase-adminsdk*, id_rsa*, *.sqlite, *.sqlite3, *.db, *.dump. Do not modify anything.
+
+Answer with Markdown only, at most 150 lines, with these sections:
+## Architecture
+## Modules
+## Entry points
+## API contracts
+## Conventions
+## How to run and test
+
+===== next prompt =====
+Write a context digest of the repository `Acme-fe` (the current directory) for coding
+agents that will work on it later and must not re-explore it from scratch.
+
+Known so far: kinds frontend, e2e. Commands:
+- dev: `npm run start`
+- test: `npm run test`
+- e2e: `npm run test:e2e`
+
+Explore with read-only tools. Never open, quote or describe files matching
+*.p8, *.pem, *.key, *.p12, *.pfx, *.keystore, *.jks, .env*, *credentials*, *secret*, *service-account*, *serviceaccount*, *firebase-adminsdk*, id_rsa*, *.sqlite, *.sqlite3, *.db, *.dump. Do not modify anything.
+
+Answer with Markdown only, at most 150 lines, with these sections:
+## Architecture
+## Modules
+## Entry points
+## API contracts
+## Conventions
+## How to run and test
+
+===== next prompt =====
+Classify the repository `tools` from these names (no file contents are given).
+A repository may have several kinds. Allowed kinds: backend, frontend, e2e, qa, library, infra, unknown.
+A rule-based classifier guessed: library.
+
+Files near the root: README.md, package.json
+Dependencies: lodash
+Scripts: none
+
+Return only JSON: {"kinds": ["<kind>", ...]}
+
+===== next prompt =====
+Write a context digest of the repository `tools` (the current directory) for coding
+agents that will work on it later and must not re-explore it from scratch.
+
+Known so far: kinds library. Commands:
+- none detected
+
+Explore with read-only tools. Never open, quote or describe files matching
+*.p8, *.pem, *.key, *.p12, *.pfx, *.keystore, *.jks, .env*, *credentials*, *secret*, *service-account*, *serviceaccount*, *firebase-adminsdk*, id_rsa*, *.sqlite, *.sqlite3, *.db, *.dump. Do not modify anything.
+
+Answer with Markdown only, at most 150 lines, with these sections:
+## Architecture
+## Modules
+## Entry points
+## API contracts
+## Conventions
+## How to run and test
+
+===== next prompt =====
+Summarize this document in at most two sentences: what it is and what it is for.
+Answer with the summary only.
+
+Document `roadmap.md`:
+<document>
+# Roadmap
+
+Ship v2.
+</document>
+
+===== next prompt =====
+Summarize this folder `shots/` in at most two sentences: what it is and what it is for.
+You only get its file names and a few small prose files. Answer with the summary only.
+
+<folder>
+## Files (1 of 1 files listed)
+- shots/home.png
+
+</folder>
+
+===== next prompt =====
+Summarize this folder `web/` in at most two sentences: what it is and what it is for.
+You only get its file names and a few small prose files. Answer with the summary only.
+
+<folder>
+## Files (4 of 5 files listed)
+- web/README.md
+- web/build.mjs
+- web/index.html
+- web/propiedades/casa-1.html
+
+### web/README.md
+```
+# Acme web
+
+Static site of the properties.
+```
+
+</folder>

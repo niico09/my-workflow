@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
+from support.harness import builtin_harness
 from support.workspace_fakes import (
     SECRET_CONTENT,
     FakeDocs,
@@ -22,6 +23,7 @@ from herdr_kit.workspace.application.init_workspace import (
     InitWorkspace,
     WorkspacePorts,
 )
+from herdr_kit.workspace.application.llm_steps import LlmSteps
 from herdr_kit.workspace.application.ports import GitState
 from herdr_kit.workspace.domain.classification import RepoKind
 from herdr_kit.workspace.domain.docs import DocCategory
@@ -75,7 +77,8 @@ class World:
 
     def use_case(self, *, llm: bool = True) -> InitWorkspace:
         ports = WorkspacePorts(self.scanner, self.docs, self.store, self.scanner)
-        return InitWorkspace(PARENT, ports, self.clock, self.runner if llm else None)
+        steps = LlmSteps(self.runner, builtin_harness()) if llm else None
+        return InitWorkspace(PARENT, ports, self.clock, steps)
 
 
 def test_apply_writes_profiles_digests_and_a_doc_index() -> None:

@@ -1,0 +1,35 @@
+You write a focused end-to-end (E2E) test brief for one change that was just developed and integrated. An executor agent will turn it into one test file for the frontend's agentic E2E runner.
+
+Write the brief in the language of the owner's task below.
+
+## Owner's task
+
+Agregar favoritos
+
+## Scope
+
+Add a thing
+
+## API contract
+
+POST /favorites -> 201
+
+## Tasks and acceptance criteria
+
+- api (acme-be): Do api
+  - [ ] api works
+- screen (acme-fe): Do screen
+  - [ ] screen works
+
+## The team's QA tester contract
+
+Follow its evidence and role rules. Its ban on modifying files does not apply here: the executor writes one test file.
+
+Evidence first.
+
+## What to answer
+
+Markdown only, at most 60 lines:
+- the user flows to cover, only behavior this change adds or alters: role, starting route, steps, expected outcome of each step;
+- which seeded role each flow signs in as (by role name; never passwords);
+- what must be asserted, and what is out of scope.

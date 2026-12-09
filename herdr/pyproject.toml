@@ -15,10 +15,16 @@ herdr-orq = "herdr_kit.cli.orq:main"
 dev = [
     "hypothesis>=6.130",
     "import-linter>=2.3",
+    "opentelemetry-sdk>=1.46.1",
     "pyright>=1.1.400",
     "pytest>=8.4",
     "pytest-cov>=6.1",
     "ruff>=0.12",
+]
+observability = [
+    "arize-phoenix>=22.1.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-sdk>=1.46.1",
 ]
 
 [build-system]
@@ -87,7 +93,11 @@ venv = ".venv"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["-ra", "--strict-markers", "--strict-config"]
+# `-p no:phoenix`: the observability group installs a pytest plugin; the suite must not depend on it.
+addopts = ["-ra", "--strict-markers", "--strict-config", "-p", "no:phoenix", "-m", "not live"]
+markers = [
+    "live: runs a real model backend (the local opencode CLI); opt in with `-m live`",
+]
 # tests/support holds harness code shared by several suites.
 pythonpath = ["tests"]
 xfail_strict = true
@@ -108,6 +118,7 @@ containers = [
     "herdr_kit.orchestration",
     "herdr_kit.flow",
     "herdr_kit.verification",
+    "herdr_kit.evals",
 ]
 layers = ["application", "domain"]
 
@@ -120,6 +131,8 @@ source_modules = [
     "herdr_kit.orchestration.domain",
     "herdr_kit.flow.domain",
     "herdr_kit.verification.domain",
+    "herdr_kit.evals.domain",
+    "herdr_kit.harness.domain",
 ]
 forbidden_modules = ["herdr_kit.adapters", "herdr_kit.cli"]
 
@@ -132,6 +145,8 @@ source_modules = [
     "herdr_kit.orchestration",
     "herdr_kit.flow",
     "herdr_kit.verification",
+    "herdr_kit.evals",
+    "herdr_kit.harness",
     "herdr_kit.shared",
 ]
 forbidden_modules = ["herdr_kit.adapters"]
@@ -145,6 +160,8 @@ source_modules = [
     "herdr_kit.orchestration",
     "herdr_kit.flow",
     "herdr_kit.verification",
+    "herdr_kit.evals",
+    "herdr_kit.harness",
     "herdr_kit.shared",
     "herdr_kit.adapters",
 ]
@@ -160,6 +177,21 @@ forbidden_modules = [
     "herdr_kit.orchestration",
     "herdr_kit.flow",
     "herdr_kit.verification",
+    "herdr_kit.harness",
+]
+
+[[tool.importlinter.contracts]]
+name = "The harness is a leaf: features render its templates, it knows no feature"
+type = "forbidden"
+source_modules = ["herdr_kit.harness"]
+forbidden_modules = [
+    "herdr_kit.workspace",
+    "herdr_kit.planning",
+    "herdr_kit.orchestration",
+    "herdr_kit.flow",
+    "herdr_kit.verification",
+    "herdr_kit.evals",
+    "herdr_kit.shared",
 ]
 
 [[tool.importlinter.contracts]]
@@ -192,4 +224,16 @@ forbidden_modules = [
     "herdr_kit.planning.application",
     "herdr_kit.workspace.application",
     "herdr_kit.flow.application",
+]
+
+[[tool.importlinter.contracts]]
+name = "Evals stand alone: they read cases and ask a judge, never run a flow"
+type = "forbidden"
+source_modules = ["herdr_kit.evals"]
+forbidden_modules = [
+    "herdr_kit.workspace",
+    "herdr_kit.planning",
+    "herdr_kit.orchestration",
+    "herdr_kit.flow",
+    "herdr_kit.verification",
 ]

@@ -73,11 +73,14 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from herdr_kit.adapters.atomic_file import write_atomic
 from herdr_kit.adapters.flow_config_file import DEFAULT_CONFIG_PATH, load_flow_config
 from herdr_kit.adapters.fs_flow_state import FilesystemFlowState
+from herdr_kit.adapters.fs_harness import HARNESS_ENV, load_selected_harness
 from herdr_kit.adapters.herdr_cli import HerdrCli
 from herdr_kit.adapters.task_file import read_task_file
 from herdr_kit.cli.exit_codes import (
@@ -90,7 +93,7 @@ from herdr_kit.cli.exit_codes import (
     EXIT_USAGE,
 )
 from herdr_kit.cli.flow_wait import add_wait_parser
-from herdr_kit.flow.application.onboarding import DeveloperOnboarding
+from herdr_kit.flow.application.onboarding import ONBOARDING_TEMPLATES, DeveloperOnboarding
 from herdr_kit.flow.domain.config import DEFAULT_TIMEOUT_MS, ROLE_RE, FlowConfig
 from herdr_kit.flow.domain.delivery import (
     DeliveryIssue,
@@ -101,14 +104,46 @@ from herdr_kit.flow.domain.delivery import (
 from herdr_kit.flow.domain.errors import AgentSuffixInUseError, AlreadyArmedError, FlowError
 from herdr_kit.flow.domain.flow_key import MAX_AGENT_NAME, FlowKey, resolve_agents, slugify  # noqa: F401
 from herdr_kit.flow.domain.impossible import CapReport, render_impossible
+from herdr_kit.harness.domain.harness import HarnessError
 
 # MAX_AGENT_NAME and slugify stay importable from here for callers of the legacy surface.
 from herdr_kit.shared.ports.herdr import HerdrClient, HerdrError, Pane, Worktree
+
+if TYPE_CHECKING:
+    from herdr_kit.harness.domain.harness import Harness
 
 DEFAULT_CONFIG = DEFAULT_CONFIG_PATH
 
 # The legacy module's one herdr client: stateless, so a module constant is safe.
 HERDR: HerdrClient = HerdrCli()
+
+
+FLOW_TEMPLATES = (
+    "flow.commit_msg_infer", "flow.commit_msg_key", "flow.delivery", "flow.developer_contract",
+    "flow.findings", "flow.findings_apply", "flow.findings_approved", "flow.gate_brief",
+    "flow.gate_skills", "flow.orchestrator_brief", "flow.pr_new", "flow.pr_open",
+    "flow.stacked_delivery", "flow.stacked_first_new", "flow.stacked_first_open",
+    *ONBOARDING_TEMPLATES,
+)
+"""Every harness template herdr-flow renders: checked once, when the harness loads."""
+
+
+@cache
+def _harness() -> Harness:
+    """The harness every flow prompt is rendered from: ``$HERDR_HARNESS`` or the bundled one."""
+    try:
+        harness = load_selected_harness(None, os.environ)
+        harness.require(FLOW_TEMPLATES)
+    except HarnessError as exc:
+        raise FlowError(f"{HARNESS_ENV}: {exc}") from exc
+    return harness
+
+
+def __getattr__(name: str) -> str:
+    """`DEVELOPER_CONTRACT` stays importable as the legacy `str.format` template ({key})."""
+    if name == "DEVELOPER_CONTRACT":
+        return _harness().render("flow.developer_contract", flow_key="{key}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 
@@ -150,30 +185,28 @@ RepoState = FilesystemFlowState
 
 
 def build_prompt(repo: dict, round_number: int, files: list[Path]) -> str:
-    lines = [
-        f"[Herdr flow] repo={repo['name']} ronda={round_number}/{repo['max_rounds']}",
-        "Sos el worker de este repo. Aplicá estos hallazgos y terminá el turno.",
-        "Reglas: no respondas a qa/review/validator. No les escribas. No abras diálogo.",
-        f"No commitees: cuando termines, terminá el turno y la review vuelve a correr sola "
-        f"hasta que `herdr-flow gate {repo['name']}` dé 0.",
-        "",
-    ]
-    for path in files:
-        role = path.name.split("-")[0]
-        lines.append(f"=== {role} ({path.name}) ===")
-        lines.append(path.read_text(encoding="utf-8").strip())
-        lines.append("")
-    return "\n".join(lines)
+    return _findings_prompt(repo, round_number, files, "flow.findings_apply")
 
 
-DEVELOPER_CONTRACT = (
-    "Regla del flow: NO commitees hasta que `herdr-flow gate {key}` devuelva 0. "
-    "Cuando termines un cambio, terminá el turno sin commitear: la review (qa + review) "
-    "corre sola sobre tu diff sin commitear y te llegan los hallazgos o el OK con las "
-    "instrucciones de commit, push y PR. Nunca mergees ni hagas force push. "
-    "No uses comandos destructivos (rm -rf, git clean, reset --hard) ni para limpiar "
-    "temporales: dejalos en /tmp, así no quedás esperando una confirmación humana."
-)
+def approved_findings_prompt(repo: dict, round_number: int, files: list[Path]) -> str:
+    """Minor findings on an approved diff: handed over as information, not to apply."""
+    return _findings_prompt(repo, round_number, files, "flow.findings_approved")
+
+
+def _findings_prompt(repo: dict, round_number: int, files: list[Path], instruction: str) -> str:
+    findings = "".join(
+        f"\n=== {path.name.split('-')[0]} ({path.name}) ===\n"
+        f"{path.read_text(encoding='utf-8').strip()}\n"
+        for path in files
+    )
+    return _harness().render(
+        "flow.findings", repo=repo["name"], round=str(round_number),
+        max_rounds=str(repo["max_rounds"]), instruction=_harness().render(instruction),
+        findings=findings)
+
+
+def developer_contract(key: str) -> str:
+    return _harness().render("flow.developer_contract", flow_key=key)
 
 
 def build_brief(repo: dict, role: str, round_number: int, profile: dict | None = None,
@@ -181,38 +214,14 @@ def build_brief(repo: dict, role: str, round_number: int, profile: dict | None =
     """The other half of the loop: tell a gate there is work, and teach it the only channel."""
     profile = profile or {}
     skills = profile.get("skills") or []
-    where = cwd or repo.get("path") or "."
-    tag = diff_hash or "-"
-    lines = [
-        f"[Herdr flow] repo={repo['name']} rol={role} ronda={round_number} diff={tag}",
-        f"Foco: {profile.get('focus', role)}. Es una review PRE-COMMIT y de solo lectura.",
-        "",
-    ]
+    skills_block = ""
     if skills:
-        lines.append("Antes de revisar, leé y aplicá estas skills (en este orden):")
-        lines.extend(f"  - {path}" for path in skills)
-        lines.append("")
-    lines += [
-        f"Objetivo exacto (cwd {where}): lo que el developer todavía NO commiteó:",
-        f"    git -C {where} diff --cached     # staged",
-        f"    git -C {where} diff              # unstaged",
-        f"    git -C {where} ls-files --others --exclude-standard   # archivos nuevos (leelos)",
-        "Revisá SOLO ese diff y su blast radius (llamadores, tests y contratos afectados).",
-        "No edites ni borres archivos, no hagas stage, no commitees, no corras formatters que escriban.",
-        "Nada de comandos destructivos (rm, git clean/restore/checkout/stash): te bloquean y",
-        "frenan el flow. Si corrés tests en Python, usá PYTHONDONTWRITEBYTECODE=1.",
-        "",
-        "Un hallazgo accionable por post, con archivo:línea, severidad (blocker|major|minor) y arreglo:",
-        f"    printf '%s\\n' \"descripción del hallazgo\" | herdr-flow post {repo['name']} {role} --diff {tag}",
-        "",
-        "Al final, SIEMPRE, publicá tu veredicto (aunque no haya hallazgos):",
-        f"    herdr-flow verdict {repo['name']} {role} {tag} --pass   # sin blocker ni major",
-        f"    herdr-flow verdict {repo['name']} {role} {tag} --fail",
-        "",
-        "Reglas: no le escribas al worker, no uses herdr agent prompt, no abras diálogo con",
-        "otros agentes. Cuando hayas publicado todo, terminá el turno.",
-    ]
-    return "\n".join(lines)
+        skills_block = _harness().render(
+            "flow.gate_skills", skills="\n".join(f"  - {path}" for path in skills)) + "\n\n"
+    return _harness().render(
+        "flow.gate_brief", repo=repo["name"], role=role, round=str(round_number),
+        tag=diff_hash or "-", focus=str(profile.get("focus", role)), skills_block=skills_block,
+        where=cwd or repo.get("path") or ".")
 
 
 # --------------------------------------------------------------------------- #
@@ -279,12 +288,26 @@ def verdicts_for(state: "RepoState", roles: list[str], diff_hash: str) -> dict:
     return result
 
 
-def prompt_gates(repo: dict, briefs: list[tuple[str, str]], parallel: bool) -> list[tuple[str, str]]:
-    """Send each brief with --wait. Returns [(role, error)] for the gates that failed."""
+def elapsed_ms(start: float) -> int:
+    """Milliseconds since a ``time.monotonic()`` reading (for the events' ``duration_ms``)."""
+    return max(0, round((time.monotonic() - start) * 1000))
+
+
+def prompt_gates(repo: dict, briefs: list[tuple[str, str]], parallel: bool,
+                 state: "RepoState | None" = None,
+                 round_number: int | None = None) -> list[tuple[str, str]]:
+    """Send each brief with --wait. Returns [(role, error)] for the gates that failed.
+
+    With a ``state``, each gate's prompt is journaled as a timed ``gate`` event (ok/error).
+    """
     errors: list[tuple[str, str]] = []
 
     def one(role: str, brief: str) -> None:
+        start = time.monotonic()
         outcome = HERDR.prompt_agent(repo["gates"][role], brief, repo["timeout_ms"])
+        if state is not None:
+            state.record_event(role, "gate", "ok" if outcome.ok else "error", round_number,
+                               duration_ms=elapsed_ms(start))
         if not outcome.ok:
             errors.append((role, outcome.detail))
 
@@ -515,16 +538,18 @@ def cmd_drain(args: argparse.Namespace) -> int:
         prompt = build_prompt(repo, round_number, files)
 
         state.set_round(round_number)
+        started = time.monotonic()
         outcome = HERDR.prompt_agent(repo["worker"], prompt, repo["timeout_ms"])
+        took = elapsed_ms(started)
         if not outcome.ok:
             state.set_round(current)
-            state.record_event("flow", "round", "error", round_number)
+            state.record_event("flow", "round", "error", round_number, duration_ms=took)
             print(f"herdr-flow: herdr agent prompt failed: {outcome.detail}", file=sys.stderr)
             print(f"{args.repo}: ronda revertida a {current}, hallazgos intactos", file=sys.stderr)
             return EXIT_HERDR
 
         target = archive_findings(state, files, round_number)
-        state.record_event("flow", "round", "sent", round_number)
+        state.record_event("flow", "round", "sent", round_number, duration_ms=took)
         print(
             f"{args.repo}: ronda {round_number}/{repo['max_rounds']} enviada a "
             f"{repo['worker']} ({len(files)} hallazgo(s) archivados en {target})"
@@ -579,7 +604,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         print(f"[dry run] no se envió nada; el diff {diff_hash} sigue sin revisar")
         return EXIT_OK
 
-    errors = prompt_gates(repo, briefs, parallel=not args.serial)
+    errors = prompt_gates(repo, briefs, parallel=not args.serial, state=state,
+                          round_number=current)
     if errors:
         for role, detail in errors:
             print(f"herdr-flow: {gates[role]} ({role}) failed: {detail}", file=sys.stderr)
@@ -892,38 +918,13 @@ def stacked_delivery_steps(branch: str, base: str, pr: dict | None, msg: str,
     nxt, after = f"{stem}-part{index + 1}", f"{stem}-part{index + 2}"
     slices = -(-size // threshold)
     if pr and pr.get("state") == "OPEN":
-        first = f"el PR de `{branch}` ya existe ({pr['url']}): con el push alcanza, no abras otro."
+        first = _harness().render("flow.stacked_first_open", branch=branch, url=pr["url"])
     else:
-        first = (f"`gh pr create --base {base} --head {branch} --title \"<título> (1/N)\" "
-                 "--body-file <archivo>`.")
-    return [
-        f"[Herdr flow] qa y review aprobaron el diff {diff_hash}, pero tiene {size} líneas "
-        f"cambiadas (umbral {threshold}). {STACKED_MARKER} (~{slices} partes de "
-        f"≤{threshold} líneas) para que la review humana sea chica. `herdr-flow gate` da 0.",
-        "Reglas del corte:",
-        "- Partí por cohesión, no por cantidad: cada parte es un cambio entendible solo, "
-        "ordenadas por dependencia (modelo/dominio → servicios → API/UI → tests que faltan), "
-        "con sus tests en la misma parte que el código que prueban.",
-        "- NO toques el working tree: nada de `git stash`, `git checkout -- <file>`, "
-        "`git reset --hard` ni editar archivos. El gate aprobó este árbol exacto: si cambia, "
-        "el commit se bloquea. Solo elegí qué stagear (`git add <paths>` o `git add -p`).",
-        f"- Commits: {msg}. NUNCA --no-verify. Push sin force (nunca --force ni --force-with-lease).",
-        f"1. Parte 1 en `{branch}`: stageá su subset, `git commit`, "
-        f"`git push -u origin HEAD:{branch}`, y {first}",
-        f"2. Parte 2: `git switch -c {nxt}` (lleva el working tree), stageá, commit, "
-        f"`git push -u origin HEAD:{nxt}`, `gh pr create --base {branch} --head {nxt} "
-        "--title \"<título> (2/N)\" --body-file <archivo>`.",
-        f"3. Cada parte siguiente igual, sobre la anterior: `{after}` con "
-        f"`--base {nxt} --head {after}`, y así.",
-        "4. Al final `git status` tiene que quedar limpio y quedate en la rama de la última parte "
-        "(herdr-flow sigue esa rama para las próximas rondas).",
-        f"Body de cada PR: resumen de la parte, 'Stack i/N' con el link al PR anterior, y una "
-        f"sección 'Review herdr-flow' con qa=pass, review=pass sobre el diff {diff_hash} "
-        "(más los hallazgos menores si te los pasé). Después editá el body del PR 1 con la "
-        "lista completa del stack y el orden de merge.",
-        "5. NO mergees ningún PR: los mergea un humano, de abajo hacia arriba.",
-        "Al final respondé solo con las URLs de los PRs en orden y terminá el turno.",
-    ]
+        first = _harness().render("flow.stacked_first_new", base=base, branch=branch)
+    return _harness().render(
+        "flow.stacked_delivery", diff_hash=diff_hash, size=str(size), threshold=str(threshold),
+        marker=STACKED_MARKER, slices=str(slices), msg=msg, branch=branch, first=first,
+        next=nxt, after=after).split("\n")
 
 
 def delivery_prompt(config: dict, repo: dict, state: RepoState, diff_hash: str,
@@ -934,36 +935,18 @@ def delivery_prompt(config: dict, repo: dict, state: RepoState, diff_hash: str,
             or default_base(cwd))
     key = commit_key(config, repo, branch)
     pr = flow_pr(state, repo)
-    if key:
-        msg = f'el mensaje empieza con "{key}: " seguido del resumen (convención del repo)'
-    else:
-        msg = ("deducí el formato del mensaje (hook commit-msg en .husky/ o .git/hooks, "
-               "commitlint, `git log --oneline -20`) y respetalo; si pide una key de tarjeta y "
-               "no la tenés, deducila de la rama o del contexto de la tarea")
+    msg = (_harness().render("flow.commit_msg_key", commit_key=key) if key
+           else _harness().render("flow.commit_msg_infer"))
     threshold = stack_threshold(config, repo)
     size = diff_lines(cwd, index_dir) if threshold else 0
     if threshold and size > threshold:
         return "\n".join(stacked_delivery_steps(branch, base, pr, msg, diff_hash, size, threshold))
-    lines = [
-        f"[Herdr flow] {repo['name']}: qa y review aprobaron el diff {diff_hash}. "
-        f"`herdr-flow gate {repo['name']}` da 0. Hacé la entrega en este turno:",
-        f"1. Commit con todo el diff (`git add -A && git commit`): {msg}. NUNCA uses "
-        "--no-verify: si un hook falla, corregí el mensaje y reintentá.",
-        f"2. Push sin force: `git push -u origin HEAD:{branch}` (nunca --force ni --force-with-lease).",
-    ]
     if pr and pr.get("state") == "OPEN":
-        lines.append(f"3. El PR ya existe ({pr['url']}): con el push alcanza; no abras otro.")
+        pr_step = _harness().render("flow.pr_open", url=pr["url"])
     else:
-        lines.append(
-            f"3. Abrí el PR: `gh pr create --base {base} --head {branch} --title \"<título>\" "
-            "--body-file <archivo>`. Título = el mismo resumen del commit. Body: resumen del "
-            f"cambio, y una sección 'Review herdr-flow' con: qa=pass, review=pass sobre el diff "
-            f"{diff_hash}, más los hallazgos menores si te los pasé.")
-    lines += [
-        "4. NO mergees el PR: lo mergea un humano.",
-        "Al final respondé solo con la URL del PR y terminá el turno.",
-    ]
-    return "\n".join(lines)
+        pr_step = _harness().render("flow.pr_new", base=base, branch=branch, diff_hash=diff_hash)
+    return _harness().render("flow.delivery", repo=repo["name"], diff_hash=diff_hash, msg=msg,
+                             branch=branch, pr_step=pr_step)
 
 
 def delivery_issue_for(config: dict, repo: dict, state: RepoState, pr: dict) -> DeliveryIssue | None:
@@ -1114,7 +1097,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         log(f"worker <- {text[:80]!r} rc={outcome.returncode}")
 
     index_dir = state.root / "index-cache"  # stat-cached index: cheap polling
-    onboarding = DeveloperOnboarding(state)
+    onboarding = DeveloperOnboarding(state, _harness())
     log(f"watch start: worker={repo['worker']} gates={repo['gates']} debounce={debounce}s")
     missing_polls = 0
     worker_blocked_notified = False
@@ -1145,7 +1128,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             continue
         if awaiting.exists():
             check_awaited_delivery(config, repo, state, log)
-        first = onboarding.claim_first_message(DEVELOPER_CONTRACT.format(key=args.repo))
+        first = onboarding.claim_first_message(developer_contract(args.repo))
         if first is not None:
             tell_worker(first)
             continue
@@ -1233,16 +1216,18 @@ def _agent_status(name: str) -> str | None:
 def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_worker,
               index_dir: Path | None = None) -> None:
     current = state.round()
+    started = time.monotonic()
     log(f"review diff={diff_hash} ronda={current}/{repo['max_rounds']}")
     briefs = [(role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash))
               for role in roles]
-    errors = prompt_gates(repo, briefs, parallel=True)
+    errors = prompt_gates(repo, briefs, parallel=True, state=state, round_number=current)
     for role, detail in errors:
         log(f"gate {role} falló: {detail}")
     stuck = [role for role in roles if _agent_status(repo["gates"][role]) == "blocked"]
     if stuck:
         state.processed_file.write_text(diff_hash + "\n")
-        state.record_event("flow", "review", "blocked", current)
+        state.record_event("flow", "review", "blocked", current,
+                           duration_ms=elapsed_ms(started))
         log(f"gate(s) {stuck} bloqueados esperando a un humano: aviso y no sigo con este diff")
         HERDR.notify(f"herdr-flow: {repo['name']} gate bloqueado",
                      f"{', '.join(stuck)} espera tu confirmación en su panel. "
@@ -1257,7 +1242,8 @@ def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_work
     state.set_reviewed_round(current)
     verdicts = verdicts_for(state, roles, diff_hash)
     state.record_event(
-        "flow", "review", "pass" if all(v == "pass" for v in verdicts.values()) else "fail", current
+        "flow", "review", "pass" if all(v == "pass" for v in verdicts.values()) else "fail", current,
+        duration_ms=elapsed_ms(started),
     )
     log(f"veredictos {verdicts} pendientes={len(state.pending())}")
     for role, verdict in verdicts.items():
@@ -1276,10 +1262,7 @@ def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_work
     if all(v == "pass" for v in verdicts.values()):
         # Only minor findings: approved, but hand them over as information.
         files = state.pending()
-        text = build_prompt(repo, current, files).replace(
-            "Aplicá estos hallazgos y terminá el turno.",
-            "Los gates APROBARON. Hallazgos menores, solo informativos: NO los apliques ahora "
-            "(cualquier cambio reabre la review); anotalos para otra tarea si valen la pena:")
+        text = approved_findings_prompt(repo, current, files)
         archive_findings(state, files, current)
         log("aprobado con hallazgos menores: commit + push + PR")
         deliver(args, repo, state, diff_hash, log, tell_worker, preface=text,
@@ -1517,40 +1500,10 @@ def build_orchestrator_brief(config: dict, name: str) -> str:
     back = resolve_flow(config, back_key)
     front = resolve_flow(config, front_key)
     timeout = (config.get("defaults") or {}).get("timeout_ms", DEFAULT_TIMEOUT_MS)
-    return "\n".join([
-        f"[Herdr flow] padre={name} rol=orquestador integracion=back<->front",
-        f"Tu cwd es la raiz del proyecto padre: {parent['path']}",
-        "",
-        f"Sos el orquestador de la integracion entre `{back_key}` (back) y `{front_key}` (front).",
-        "No escribis codigo: repartis trabajo y revisas que los dos lados encajen.",
-        "",
-        "## Como trabajas",
-        "",
-        "1. Recibis una intencion en lenguaje natural. Si es ambigua, preguntas una vez y paras.",
-        "2. Armas DOS prompts independientes, uno por lado. Cada uno tiene que ser",
-        "   autosuficiente: el otro agente no ve esta conversacion ni este repo.",
-        "3. Los despachas, uno por lado:",
-        "",
-        f"    herdr agent prompt {back['worker']} \"<prompt del back>\" --wait --timeout {timeout}",
-        f"    herdr agent prompt {front['worker']} \"<prompt del front>\" --wait --timeout {timeout}",
-        "",
-        "4. Cuando los dos volvieron, revisas el resultado: lees el diff de los dos repos",
-        "   y buscas lo que rompe el contrato ENTRE ellos (nombre de campo, tipo, codigo",
-        "   de estado, forma del payload, ruta, paginacion, manejo de errores).",
-        "5. Reportas en cinco lineas: que hizo cada lado, que quedo desalineado, que falta.",
-        "",
-        "## Reglas duras",
-        "",
-        "- No escribis codigo ni editas archivos de los repos. Tu producto son prompts y un reporte.",
-        "  Tampoco arrancas agentes: si un dev no existe, lo reportas y paras.",
-        f"- Un solo despacho por intencion. Si algo salio mal, no re-despachas: lo reportas",
-        "  y esperas a que una persona decida.",
-        "- Si la intencion se resuelve sin tocar un lado, decilo y no despaches ese lado.",
-        "- Cada dev hace su commit y su PR en el mismo turno. No commiteas vos.",
-        "- Nunca uses --until: --wait ya alcanza.",
-        "- Si `herdr agent prompt` devuelve agent_blocked, ese agente esta trabado",
-        "  esperando a un humano. Lo reportas y no insistas.",
-    ])
+    return _harness().render(
+        "flow.orchestrator_brief", name=name, path=str(parent["path"]), back_key=back_key,
+        front_key=front_key, back_worker=back["worker"], front_worker=front["worker"],
+        timeout=str(timeout))
 
 
 def split_target(workspace_id: str, root_pane: str | None) -> Pane:

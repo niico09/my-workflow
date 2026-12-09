@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from unittest.mock import ANY
 
 import pytest
 
@@ -113,5 +114,108 @@ def test_the_summary_is_counts_only() -> None:
         "deliveries_blocked": 1,
         "deliveries_accepted": 2,
         "owner_actions": 2,
+        "stages": {},
+        "input_tokens": None,
+        "output_tokens": None,
+        "outcomes": ANY,
     }
-    assert all(isinstance(value, int) for value in document.values())
+
+
+def test_timed_events_round_trip_and_add_only_counts() -> None:
+    timed = FlowEvent(AT, "qa", "gate", "ok", 1, duration_ms=1500, input_tokens=10, output_tokens=3)
+
+    assert parse_line(timed.to_line()) == timed
+    assert set(json.loads(timed.to_line())) == {
+        "at",
+        "actor",
+        "action",
+        "result",
+        "round",
+        "duration_ms",
+        "input_tokens",
+        "output_tokens",
+    }
+
+
+@pytest.mark.parametrize("field", ["duration_ms", "input_tokens", "output_tokens"])
+def test_a_negative_or_absurd_count_is_refused(field: str) -> None:
+    with pytest.raises(InvalidEventError):
+        FlowEvent(AT, "flow", "gate", "ok", **{field: -1})
+    with pytest.raises(InvalidEventError):
+        FlowEvent(AT, "flow", "gate", "ok", **{field: 10**12})
+
+
+@pytest.mark.parametrize("bad", ["12", True, -5, 1.5, None, 10**13])
+def test_a_malformed_count_drops_the_key_not_the_line(bad: object) -> None:
+    line = json.loads(event("gate", "ok").to_line()) | {"duration_ms": bad}
+
+    parsed = parse_line(json.dumps(line))
+
+    assert parsed is not None
+    assert parsed.duration_ms is None
+
+
+def test_the_summary_times_each_stage_and_totals_reported_tokens() -> None:
+    logs = {
+        "demo@a": [
+            FlowEvent(AT, "qa", "gate", "ok", 0, duration_ms=1000, input_tokens=5),
+            FlowEvent(AT, "review", "gate", "error", 0, duration_ms=3000),
+            FlowEvent(AT, "flow", "review", "fail", 0, duration_ms=3200),
+            FlowEvent(AT, "qa", "verdict", "pass", 0),
+        ],
+        "demo@b": [FlowEvent(AT, "qa", "gate", "ok", 0)],
+    }
+
+    activity = summarize(logs)
+
+    assert activity.to_document()["stages"] == {
+        "gate": {"events": 3, "timed": 2, "mean_ms": 2000, "max_ms": 3000},
+        "review": {"events": 1, "timed": 1, "mean_ms": 3200, "max_ms": 3200},
+    }
+    assert (activity.input_tokens, activity.output_tokens) == (5, None)
+
+
+def test_outcomes_count_each_flow_once_per_figure() -> None:
+    def at(minute: int) -> datetime:
+        return AT.replace(minute=minute)
+
+    logs = {
+        "first-pass@a": [
+            FlowEvent(at(1), "qa", "gate", "ok", 0),
+            FlowEvent(at(2), "flow", "review", "pass", 0),
+            FlowEvent(at(3), "flow", "delivery", "asked", 0),
+            FlowEvent(at(4), "flow", "delivery", "accepted", 0),
+        ],
+        "capped@b": [
+            FlowEvent(at(1), "review", "gate", "error", 0),
+            FlowEvent(at(2), "flow", "review", "fail", 0),
+            FlowEvent(at(3), "flow", "round", "sent", 1),
+            FlowEvent(at(4), "flow", "review", "blocked", 1),
+            FlowEvent(at(5), "flow", "review", "fail", 1),
+            FlowEvent(at(6), "flow", "round", "sent", 2),
+            FlowEvent(at(7), "flow", "cap", "capped", 2),
+        ],
+        "refused@c": [
+            FlowEvent(at(1), "flow", "review", "fail", 0),
+            FlowEvent(at(2), "flow", "round", "sent", 1),
+            FlowEvent(at(3), "flow", "review", "pass", 1),
+            FlowEvent(at(4), "flow", "delivery", "issue", 1),
+            FlowEvent(at(5), "owner", "accept-delivery", "accepted"),
+        ],
+    }
+
+    assert summarize(logs).outcomes.to_document() == {
+        "reviews": 6,
+        "reviews_passed": 2,
+        "reviews_blocked": 1,
+        "gate_calls": 2,
+        "gate_errors": 1,
+        "flows_reviewed": 3,
+        "flows_first_review_passed": 1,
+        "flows_with_rounds": 2,
+        "flows_capped": 1,
+        "rounds_total": 3,
+        "flows_asked_delivery": 2,
+        "flows_delivered": 2,
+        "flows_delivery_blocked": 1,
+    }

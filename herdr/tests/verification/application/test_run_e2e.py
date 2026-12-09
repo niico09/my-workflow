@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from support.harness import builtin_harness
 from support.planning_fakes import ScriptedRunner
 from support.planning_fixtures import plan, task
 from support.verification_fakes import FakeAnalyzer, FakeE2eExecutor, FakeEvidence, FakeInspector
@@ -56,7 +57,12 @@ def make(
     evidence.existing.add(f"{FRONT}/{OUTPUT}")
     inspector, analyzer = guard or (FakeInspector(), FakeAnalyzer())
     use_case = RunE2e(
-        planner, pi, executor, guard=GuardE2eTest(inspector, analyzer), timeout_s=1200.0
+        planner,
+        pi,
+        executor,
+        guard=GuardE2eTest(inspector, analyzer),
+        timeout_s=1200.0,
+        harness=builtin_harness(),
     )
     return use_case, planner, pi, executor, evidence
 

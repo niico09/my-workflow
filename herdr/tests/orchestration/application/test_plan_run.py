@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import pytest
+from support.harness import builtin_harness
 from support.orchestration_fakes import (
     FakeFlowGateway,
     FakeNotifier,
@@ -43,7 +44,7 @@ def make(
 ) -> tuple[PlanRun, InMemoryRunStore, FakeNotifier]:
     store, notes = InMemoryRunStore(), notifier or FakeNotifier()
     config = FlowConfig.from_document(flow_document(), "flow.json")
-    planner = PlanTask(context or FakeParentContext(), config, PARENT_DIR)
+    planner = PlanTask(context or FakeParentContext(), config, PARENT_DIR, builtin_harness())
     return (
         PlanRun(store, planner, runners, notes, TickingClock(), parent_dir=PARENT_DIR),
         store,
@@ -103,6 +104,7 @@ def test_every_planner_call_journals_the_usage_the_backend_reported() -> None:
         {
             "role": "planner",
             "backend": "claude",
+            "harness": str(builtin_harness().id),
             "model": "opus",
             "input_tokens": "1200",
             "output_tokens": "340",
@@ -116,7 +118,9 @@ def test_a_backend_that_reports_no_usage_leaves_the_fields_out() -> None:
 
     state = use_case.start("x", ticket=None, explore=False)
 
-    assert entries(store, state.run_id, "agent_call") == [{"role": "planner", "backend": "claude"}]
+    assert entries(store, state.run_id, "agent_call") == [
+        {"role": "planner", "backend": "claude", "harness": str(builtin_harness().id)}
+    ]
 
 
 def test_a_missing_manifest_fails_before_any_run_exists() -> None:

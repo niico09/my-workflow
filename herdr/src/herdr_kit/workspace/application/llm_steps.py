@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from herdr_kit.shared.ports.agent_runner import AgentOutputInvalid, AgentRequest, ToolPolicy
 from herdr_kit.workspace.application.prompts import (
+    WORKSPACE_TEMPLATES,
     digest_bundle_prompt,
     digest_prompt,
     folder_summary_prompt,
@@ -23,6 +24,7 @@ from herdr_kit.workspace.domain.classification import Classification, RepoKind
 from herdr_kit.workspace.domain.file_policy import SECRET_GLOBS
 
 if TYPE_CHECKING:
+    from herdr_kit.harness.domain.harness import Harness
     from herdr_kit.shared.ports.agent_runner import AgentRunner
     from herdr_kit.workspace.domain.signals import RepoSignals
     from herdr_kit.workspace.domain.stack import Commands
@@ -36,14 +38,19 @@ class KindsAnswer(BaseModel):
 
 
 class LlmSteps:
-    def __init__(self, runner: AgentRunner) -> None:
+    def __init__(self, runner: AgentRunner, harness: Harness) -> None:
+        """Raises :class:`HarnessError` when ``harness`` lacks a herdr-init template."""
+        harness.require(WORKSPACE_TEMPLATES)
         self._runner = runner
+        self._harness = harness
 
     def refine(
         self, name: str, signals: RepoSignals, classification: Classification, cwd: str
     ) -> Classification:
         """Kinds from file and dependency names only: no tools, no file content."""
-        result = self._runner.run(AgentRequest(refine_prompt(name, signals, classification), cwd))
+        result = self._runner.run(
+            AgentRequest(refine_prompt(name, signals, classification, self._harness), cwd)
+        )
         try:
             answer = KindsAnswer.model_validate(result.json_payload())
         except ValidationError as exc:
@@ -61,7 +68,7 @@ class LlmSteps:
     ) -> str:
         """A Markdown digest written by an agent exploring ``cwd`` read-only, secrets denied."""
         request = AgentRequest(
-            digest_prompt(name, classification, commands),
+            digest_prompt(name, classification, commands, self._harness),
             cwd,
             tools=ToolPolicy.READ_ONLY,
             denied_paths=SECRET_GLOBS,
@@ -82,7 +89,7 @@ class LlmSteps:
         bundle: str,
     ) -> str:
         """A Markdown digest from a pre-filtered ``bundle`` in the prompt (no tools)."""
-        prompt = digest_bundle_prompt(name, classification, commands, bundle)
+        prompt = digest_bundle_prompt(name, classification, commands, bundle, self._harness)
         return self._digest_text(AgentRequest(prompt, cwd))
 
     def _digest_text(self, request: AgentRequest) -> str:
@@ -94,11 +101,11 @@ class LlmSteps:
 
     def summarize(self, path: str, text: str, cwd: str) -> str:
         """A one-paragraph summary of prose ``text`` (no tools)."""
-        return self._one_paragraph(summary_prompt(path, text), cwd)
+        return self._one_paragraph(summary_prompt(path, text, self._harness), cwd)
 
     def summarize_folder(self, path: str, bundle: str, cwd: str) -> str:
         """A one-paragraph summary of a folder from its bundle (no tools)."""
-        return self._one_paragraph(folder_summary_prompt(path, bundle), cwd)
+        return self._one_paragraph(folder_summary_prompt(path, bundle, self._harness), cwd)
 
     def _one_paragraph(self, prompt: str, cwd: str) -> str:
         result = self._runner.run(AgentRequest(prompt, cwd))

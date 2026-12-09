@@ -152,3 +152,39 @@ def test_outputs_are_excluded_locally_when_the_parent_is_a_git_repo(
     out = capsys.readouterr().out
     assert f"git: added .herdr/ to {exclude}" in out
     assert f"git: .herdr/ already excluded in {exclude}" in out
+
+
+def test_an_unreadable_harness_is_a_usage_error_before_anything_is_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent = make_parent(tmp_path)
+
+    assert main([str(parent), "--harness", str(tmp_path / "nope")]) == EXIT_USAGE
+
+    assert "harness.toml" in capsys.readouterr().err
+    assert not (parent / ".herdr").exists()
+
+
+def test_a_selected_harness_is_checked_even_without_an_llm(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent = make_parent(tmp_path)
+
+    code = main([str(parent), "--no-llm", "--dry-run", "--harness", str(tmp_path / "nope")])
+
+    assert code == EXIT_USAGE
+    assert "harness.toml" in capsys.readouterr().err
+
+
+def test_a_harness_without_the_init_templates_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent = make_parent(tmp_path)
+    empty = tmp_path / "empty-harness"
+    empty.mkdir()
+    (empty / "harness.toml").write_text('name = "e"\nversion = "1"\n[templates]\n', "utf-8")
+
+    assert main([str(parent), "--harness", str(empty)]) == EXIT_USAGE
+
+    assert "missing templates: workspace." in capsys.readouterr().err
+    assert not (parent / ".herdr").exists()

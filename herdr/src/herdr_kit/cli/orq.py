@@ -15,6 +15,9 @@
 * ``report [run-id | --all | --last N] [--json]``: read-only durations, task outcomes,
   fallbacks and verification attempts of one run, or rates and means across several
   (see :mod:`herdr_kit.cli.orq_report`).
+* ``failures [--harness ID] [--json]``: read-only planning failures, failed first
+  reviews, capped tasks and failed verifications of every run, grouped by the harness
+  id of its agent calls (see :mod:`herdr_kit.cli.orq_failures`).
 * ``resume <run-id>``: continue a run from its phase (re-plan, dispatch and wait,
   verify). On a run that failed because tasks were capped or failed, it re-checks those
   flows once (after a human decided on them) and goes on when one moved.
@@ -51,6 +54,7 @@ from herdr_kit.adapters.client_up_stack import ClientUpStack
 from herdr_kit.adapters.flow_config_file import DEFAULT_CONFIG_PATH, load_optional_flow_config
 from herdr_kit.adapters.fs_env_files import FilesystemEnvFiles
 from herdr_kit.adapters.fs_evidence import FilesystemEvidence
+from herdr_kit.adapters.fs_harness import load_selected_harness
 from herdr_kit.adapters.fs_run_store import (
     CONTRACT_FILE,
     EVIDENCE_DIR,
@@ -80,9 +84,13 @@ from herdr_kit.cli.exit_codes import (
     EXIT_USAGE,
     EXIT_VERIFY_FAILED,
 )
+from herdr_kit.cli.orq_evals import add_eval_parser, add_label_parser, run_eval, run_label
+from herdr_kit.cli.orq_failures import add_failures_parser, run_failures
 from herdr_kit.cli.orq_report import add_report_parser, run_report
+from herdr_kit.cli.orq_traces import add_traces_parser, run_traces
 from herdr_kit.flow.domain.config import DEFAULT_MAX_PARALLEL
 from herdr_kit.flow.domain.errors import FlowError
+from herdr_kit.harness.domain.harness import Harness, HarnessError
 from herdr_kit.orchestration.application.dispatch_run import (
     DEFAULT_POLL_S,
     DispatchRun,
@@ -173,6 +181,7 @@ RESUMABLE_AFTER_DOWN = frozenset(RunPhase) - {RunPhase.DONE, RunPhase.CANCELLED}
 """Commands that work on a run, and so record themselves as its holder."""
 _UNREADABLE = (RunStateFormatError, PlanFormatError, ValueError)
 _USAGE_ERRORS = (
+    HarnessError,
     IllegalTransition,
     PlanningError,
     FlowError,
@@ -321,6 +330,10 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--json", action="store_true", help="print one JSON object")
 
     add_report_parser(commands)
+    add_failures_parser(commands)
+    add_traces_parser(commands)
+    add_label_parser(commands)
+    add_eval_parser(commands)
 
     listing = commands.add_parser("list", help="list the parent's runs, oldest first")
     _parent_option(listing)
@@ -430,6 +443,12 @@ def _planning_options(parser: argparse.ArgumentParser) -> None:
         help=f"herdr-flow config (default {DEFAULT_CONFIG_PATH})",
     )
     parser.add_argument("--json", action="store_true", help="print one JSON object")
+    parser.add_argument(
+        "--harness",
+        metavar="DIR",
+        help="harness directory (harness.toml + templates); default: $HERDR_HARNESS, "
+        "else the bundled one",
+    )
 
 
 def main(argv: list[str] | None = None, deps: OrqDependencies | None = None) -> int:
@@ -499,9 +518,15 @@ class _Command:
     deps: OrqDependencies
     holders: HeldRuns
 
+    def harness(self) -> Harness:
+        """Raises :class:`HarnessError` when the selected harness is invalid."""
+        return load_selected_harness(self.args.harness, self.deps.environ)
+
     def plan_run(self) -> PlanRun:
         config = self.deps.load_config(self.args.config)
-        planner = PlanTask(FilesystemWorkspaceStore(self.parent), config, str(self.parent))
+        planner = PlanTask(
+            FilesystemWorkspaceStore(self.parent), config, str(self.parent), self.harness()
+        )
         return PlanRun(
             self.store,
             planner,
@@ -558,6 +583,7 @@ class _Command:
                 tools.e2e,
                 guard=GuardE2eTest(tools.inspector, tools.analyzer),
                 timeout_s=args.e2e_timeout,
+                harness=self.harness(),
             ),
             env=tools.env,
         )
@@ -766,6 +792,10 @@ def _down(command: _Command) -> int:
 _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "down": _down,
     "report": _report,
+    "failures": lambda command: run_failures(command.store, command.args),
+    "traces": lambda command: run_traces(command.args),
+    "label-reviews": lambda command: run_label(command.args),
+    "eval-reviews": lambda command: run_eval(command.args),
     "plan": _plan,
     "run": _run,
     "resume": _resume,

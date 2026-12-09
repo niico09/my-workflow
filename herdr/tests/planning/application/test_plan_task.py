@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from support.harness import builtin_harness
 from support.planning_fakes import (
     VALID_ANSWER,
     FakeParentContext,
@@ -29,7 +30,7 @@ REQUEST = PlanRequest(task="Agregar favoritos de propiedades")
 
 def planner(context: FakeParentContext | None = None, prefix: str | None = "ACME") -> PlanTask:
     config = FlowConfig.from_document(flow_document(prefix), "flow.json")
-    return PlanTask(context or FakeParentContext(), config, PARENT_DIR)
+    return PlanTask(context or FakeParentContext(), config, PARENT_DIR, builtin_harness())
 
 
 def test_a_valid_answer_becomes_the_plan() -> None:

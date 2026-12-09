@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from herdr_kit.flow.domain.flow_key import slugify
 from herdr_kit.planning.application.answer import PlanAnswer
 from herdr_kit.planning.application.prompts import (
+    PLANNING_TEMPLATES,
     PlanningMaterial,
     planning_prompt,
     repair_prompt,
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from herdr_kit.flow.domain.config import FlowConfig
+    from herdr_kit.harness.domain.harness import Harness
     from herdr_kit.planning.application.ports import ParentContext
     from herdr_kit.planning.domain.plan import Plan
     from herdr_kit.planning.domain.targets import RepoTarget
@@ -99,10 +101,24 @@ class PlanOutcome:
 
 
 class PlanTask:
-    def __init__(self, context: ParentContext, config: FlowConfig | None, parent_dir: str) -> None:
+    def __init__(
+        self,
+        context: ParentContext,
+        config: FlowConfig | None,
+        parent_dir: str,
+        harness: Harness,
+    ) -> None:
+        """Raises :class:`HarnessError` when ``harness`` lacks a planning template."""
+        harness.require(PLANNING_TEMPLATES)
         self._context = context
         self._config = config
         self._parent_dir = parent_dir
+        self._harness = harness
+
+    @property
+    def harness_id(self) -> str:
+        """The id of the harness this planner renders its prompts from."""
+        return str(self._harness.id)
 
     def prepare(self, request: PlanRequest) -> PreparedPlanning:
         """Everything about ``request`` that needs no agent: fails fast before a run.
@@ -119,7 +135,7 @@ class PlanTask:
             )
         targets = targets_from(manifest, self._config, self._parent_dir)
         prefix = branch_prefix(request.ticket, targets)
-        prompt = planning_prompt(self._material(request, manifest, targets, prefix))
+        prompt = planning_prompt(self._material(request, manifest, targets, prefix), self._harness)
         return PreparedPlanning(prompt, targets, prefix, request.explore, request.ticket)
 
     def plan(self, request: PlanRequest, runner: AgentRunner) -> PlanOutcome:
@@ -144,7 +160,7 @@ class PlanTask:
                 violations = exc.violations
             else:
                 return PlanOutcome(plan, result.backend, attempt)
-            current = repair_prompt(prepared.prompt, result.text, violations)
+            current = repair_prompt(self._harness, prepared.prompt, result.text, violations)
         raise PlanRejectedError(violations)
 
     def _material(

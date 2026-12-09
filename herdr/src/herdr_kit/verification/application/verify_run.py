@@ -224,7 +224,11 @@ class VerifyRun:
 
     def _journal_calls(self, state: RunState, calls: Sequence[AgentCall]) -> None:
         for call in calls:
-            self._journal(state, "agent_call", agent_call_detail(call.role, call.result))
+            self._journal(
+                state,
+                "agent_call",
+                agent_call_detail(call.role, call.result, self._steps.e2e.harness_id),
+            )
 
     def _verifying(self, state: RunState) -> RunState:
         if state.phase is RunPhase.INTEGRATING:

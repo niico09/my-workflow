@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from unittest.mock import ANY
 
 import pytest
 from support.orchestration_fakes import (
@@ -355,6 +356,38 @@ def test_report_json_and_aggregate_carry_the_new_events(
     assert document["aggregate"]["planning"]["repaired"]["count"] == 1
 
 
+def test_report_task_rounds_and_caps_are_unchanged_by_the_shared_round_reader(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``failures`` reads rounds and caps with the same helper: pin what ``report`` prints."""
+    from_text = write_run(tmp_path, "texto", 0, capped=True)
+    from_events = write_run(tmp_path, "eventos", 600, capped=True)
+    capped_round = {**ROUND, "round": "3", "state": "capped", "final": "no"}
+    add_events(tmp_path, from_events, (21, "task_round", capped_round), (30, "task_round", ROUND))
+
+    assert report(tmp_path, "--all", "--json") == EXIT_OK
+
+    runs = json.loads(capsys.readouterr().out)["runs"]
+    pinned = ("capped_count", "rounds_at_cap", "rounds", "rounds_source")
+    tasks = {run["run_id"]: {k: run["tasks"][0][k] for k in pinned} for run in runs}
+    assert tasks == {
+        str(from_text): {
+            "capped_count": 1,
+            "rounds_at_cap": 2,
+            "rounds": 2,
+            "rounds_source": "cap_detail",
+        },
+        str(from_events): {
+            "capped_count": 1,
+            "rounds_at_cap": 3,
+            "rounds": 2,
+            "rounds_source": "task_round",
+        },
+    }
+    assert report(tmp_path, str(from_events)) == EXIT_OK
+    assert "capped x1 (round 3)  rounds 2  " in capsys.readouterr().out
+
+
 def write_flow_log(root: Path) -> None:
     store = FilesystemFlowStore(root)
     flow = store.for_key("demo@feat")
@@ -388,6 +421,10 @@ def test_report_counts_flow_events_only_when_asked(
         "deliveries_blocked": 0,
         "deliveries_accepted": 0,
         "owner_actions": 1,
+        "stages": {},
+        "input_tokens": None,
+        "output_tokens": None,
+        "outcomes": ANY,
     }
 
 

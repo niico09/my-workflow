@@ -1,0 +1,151 @@
+# The bundled harness: every text herdr-kit sends to a model.
+# Each template names its file and the placeholders it takes ($name in the text,
+# $$ for a literal dollar). One trailing newline per file is ignored.
+name = "herdr"
+version = "1"
+
+[templates]
+
+# planning: herdr-orq plan -> the planner model
+[templates."planning.plan"]
+file = "planning/plan.md"
+placeholders = ["explore", "task", "repos", "docs", "max_tasks", "prefix", "answer_schema"]
+
+[templates."planning.explore_tools"]
+file = "planning/explore_tools.md"
+placeholders = []
+
+[templates."planning.explore_none"]
+file = "planning/explore_none.md"
+placeholders = []
+
+[templates."planning.prefix_given"]
+file = "planning/prefix_given.md"
+placeholders = ["branch_prefix"]
+
+[templates."planning.prefix_none"]
+file = "planning/prefix_none.md"
+placeholders = []
+
+[templates."planning.repair"]
+file = "planning/repair.md"
+placeholders = ["original", "previous_answer", "violations"]
+
+# verification: herdr-orq verify -> the E2E brief (planner) and the E2E executor (pi)
+[templates."verification.brief"]
+file = "verification/brief.md"
+placeholders = ["task", "scope", "api_contract_section", "tasks", "qa_contract_section", "max_lines"]
+
+[templates."verification.brief_api_contract"]
+file = "verification/brief_api_contract.md"
+placeholders = ["api_contract"]
+
+[templates."verification.brief_qa_contract"]
+file = "verification/brief_qa_contract.md"
+placeholders = ["qa_contract"]
+
+[templates."verification.guard_rules"]
+file = "verification/guard_rules.md"
+placeholders = ["test_file"]
+
+[templates."verification.e2e_agent"]
+file = "verification/e2e_agent.md"
+placeholders = ["run_id", "command", "test_file", "guard_rules", "brief"]
+
+[templates."verification.e2e_repair"]
+file = "verification/e2e_repair.md"
+placeholders = ["test_file", "command", "guard_rules", "failure"]
+
+# workspace: herdr-init -> repo digests, classification and document summaries
+[templates."workspace.digest_format"]
+file = "workspace/digest_format.md"
+placeholders = []
+
+[templates."workspace.digest"]
+file = "workspace/digest.md"
+placeholders = ["name", "kinds", "known", "secret_globs", "digest_format"]
+
+[templates."workspace.digest_bundle"]
+file = "workspace/digest_bundle.md"
+placeholders = ["name", "kinds", "known", "bundle", "digest_format"]
+
+[templates."workspace.refine"]
+file = "workspace/refine.md"
+placeholders = ["name", "allowed", "guessed", "files", "deps", "scripts"]
+
+[templates."workspace.summary"]
+file = "workspace/summary.md"
+placeholders = ["path", "text"]
+
+[templates."workspace.folder_summary"]
+file = "workspace/folder_summary.md"
+placeholders = ["path", "bundle"]
+
+# flow: herdr-flow -> developer, gates and orchestrator
+[templates."flow.findings"]
+file = "flow/findings.md"
+placeholders = ["repo", "round", "max_rounds", "instruction", "findings"]
+
+[templates."flow.findings_apply"]
+file = "flow/findings_apply.md"
+placeholders = []
+
+[templates."flow.findings_approved"]
+file = "flow/findings_approved.md"
+placeholders = []
+
+[templates."flow.developer_contract"]
+file = "flow/developer_contract.md"
+placeholders = ["flow_key"]
+
+[templates."flow.gate_brief"]
+file = "flow/gate_brief.md"
+placeholders = ["repo", "role", "round", "tag", "focus", "skills_block", "where"]
+
+[templates."flow.gate_skills"]
+file = "flow/gate_skills.md"
+placeholders = ["skills"]
+
+[templates."flow.delivery"]
+file = "flow/delivery.md"
+placeholders = ["repo", "diff_hash", "msg", "branch", "pr_step"]
+
+[templates."flow.commit_msg_key"]
+file = "flow/commit_msg_key.md"
+placeholders = ["commit_key"]
+
+[templates."flow.commit_msg_infer"]
+file = "flow/commit_msg_infer.md"
+placeholders = []
+
+[templates."flow.pr_open"]
+file = "flow/pr_open.md"
+placeholders = ["url"]
+
+[templates."flow.pr_new"]
+file = "flow/pr_new.md"
+placeholders = ["base", "branch", "diff_hash"]
+
+[templates."flow.stacked_delivery"]
+file = "flow/stacked_delivery.md"
+placeholders = ["diff_hash", "size", "threshold", "marker", "slices", "msg", "branch", "first", "next", "after"]
+
+[templates."flow.stacked_first_open"]
+file = "flow/stacked_first_open.md"
+placeholders = ["branch", "url"]
+
+[templates."flow.stacked_first_new"]
+file = "flow/stacked_first_new.md"
+placeholders = ["base", "branch"]
+
+[templates."flow.orchestrator_brief"]
+file = "flow/orchestrator_brief.md"
+placeholders = ["name", "path", "back_key", "front_key", "back_worker", "front_worker", "timeout"]
+
+[templates."flow.onboarding_ack"]
+file = "flow/onboarding_ack.md"
+placeholders = ["contract"]
+
+[templates."flow.onboarding_task"]
+file = "flow/onboarding_task.md"
+placeholders = ["contract", "task"]

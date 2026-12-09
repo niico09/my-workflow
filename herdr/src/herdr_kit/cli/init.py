@@ -10,12 +10,14 @@ fell back to deterministic output, 1 usage or config error.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from herdr_kit.adapters.claude_cli_runner import DEFAULT_MODEL, ClaudeCliRunner
 from herdr_kit.adapters.flow_config_file import DEFAULT_CONFIG_PATH, FlowConfigDocumentFile
+from herdr_kit.adapters.fs_harness import load_selected_harness
 from herdr_kit.adapters.fs_workspace import (
     FilesystemDocSource,
     FilesystemRepoScanner,
@@ -26,8 +28,10 @@ from herdr_kit.adapters.pi_cli_runner import PiCliRunner
 from herdr_kit.adapters.system_clock import SystemClock
 from herdr_kit.cli.exit_codes import EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
 from herdr_kit.flow.domain.errors import ConfigError
+from herdr_kit.harness.domain.harness import HarnessError
 from herdr_kit.shared.agent_fallback import FallbackRunner
 from herdr_kit.workspace.application.init_workspace import InitWorkspace, WorkspacePorts
+from herdr_kit.workspace.application.llm_steps import LlmSteps
 from herdr_kit.workspace.application.local_exclude import (
     OUTPUTS_PATTERN,
     ExcludeState,
@@ -55,6 +59,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="print the plan; write nothing")
     parser.add_argument("--force", action="store_true", help="regenerate everything")
     parser.add_argument("--no-llm", action="store_true", help="deterministic digests only")
+    parser.add_argument(
+        "--harness",
+        metavar="DIR",
+        help="harness directory (harness.toml + templates); default: $HERDR_HARNESS, "
+        "else the bundled one",
+    )
     parser.add_argument(
         "--model", default=DEFAULT_MODEL, help=f"Claude model (default {DEFAULT_MODEL})"
     )
@@ -95,9 +105,13 @@ def main(argv: list[str] | None = None) -> int:
     scanner = FilesystemRepoScanner(parent)
     ports = WorkspacePorts(scanner, FilesystemDocSource(parent), store, scanner)
     use_llm = not (args.no_llm or args.dry_run)
-    use_case = InitWorkspace(
-        str(parent), ports, SystemClock(), build_runner(args) if use_llm else None
-    )
+    try:
+        harness = load_selected_harness(args.harness, os.environ)
+        llm = LlmSteps(build_runner(args), harness) if use_llm else None
+    except HarnessError as exc:
+        print(f"herdr-init: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    use_case = InitWorkspace(str(parent), ports, SystemClock(), llm)
     plan = use_case.plan(force=args.force)
     if args.dry_run:
         print(render_plan(plan, llm=not args.no_llm))
