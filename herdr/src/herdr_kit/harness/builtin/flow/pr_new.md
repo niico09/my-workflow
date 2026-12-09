@@ -1,0 +1,1 @@
+Abrí el PR: `gh pr create --base $base --head $branch --title "<título>" --body-file <archivo>`. Título = el mismo resumen del commit. Body: resumen del cambio, y una sección 'Review herdr-flow' con: qa=pass, review=pass sobre el diff $diff_hash, más los hallazgos menores si te los pasé.

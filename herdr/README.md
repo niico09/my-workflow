@@ -18,12 +18,41 @@ src/herdr_kit/
 ├── orchestration/   # schedule and dispatch tasks as parallel flows     (domain/, application/)
 ├── flow/            # findings relay with a hard round cap (herdr-flow) (domain/, application/)
 ├── verification/    # E2E on an integration worktree, evidence          (domain/, application/)
+├── harness/         # every prompt sent to a model, versioned as data   (domain/, builtin/)
 ├── shared/ports/    # abstract ports the features depend on
 ├── adapters/        # herdr, git, gh, LLM CLIs, filesystem implementations
 └── cli/             # composition root: entry points wire adapters into use cases
 legacy/              # frozen herdr-flow script: the behavioral reference
 tests/characterization/  # freezes legacy behavior (golden files in golden/)
 ```
+
+## Harness
+
+Every text herdr-kit sends to a model (planner, herdr-init digests and summaries, E2E
+brief and executor, the developer contract, gate briefs, delivery and orchestrator
+prompts) lives in a **harness**: a directory with a `harness.toml` and one file per
+template. The bundled one is `src/herdr_kit/harness/builtin/`.
+
+- Templates use `$name` / `${name}` placeholders (`$$` is a literal `$`). Each template
+  declares its placeholders in `harness.toml`; a text that uses an undeclared one, or
+  leaves a declared one unused, is refused when the harness loads. One trailing newline
+  of each file is ignored.
+- A harness is identified as `<name>@<version>+<digest>`, where the digest is a short
+  sha256 of all its files: any edit changes the id, even under the same version.
+- Select another harness with `--harness DIR` (`herdr-orq plan|run|resume|verify`,
+  `herdr-init`) or `HERDR_HARNESS=DIR` (all three commands, including `herdr-flow`).
+  Without either, the bundled one is used. An invalid harness is a usage error before
+  anything is written (`herdr-flow` reports it as a flow error).
+- `herdr-orq` writes the harness id into every `agent_call` journal entry
+  (`detail.harness`), so run outcomes can be compared per harness.
+- Control signals and evaluation stay in code on purpose: the stacked-delivery marker
+  herdr-flow matches, and the review judge's prompt and questions (the eval is the metric
+  a harness is measured by, so a harness must not be able to change it).
+- `tests/golden/prompts/` pins what the bundled harness renders, byte for byte;
+  `UPDATE_GOLDEN=1 uv run pytest tests/...` rewrites them after an intended change.
+
+To try a variant: copy `src/herdr_kit/harness/builtin/` somewhere, edit it, bump
+`version`, and pass it with `--harness`.
 
 ## herdr-flow additions
 
@@ -82,13 +111,32 @@ runs against both) and adds:
   (`***`). A later cap overwrites the file with the latest state; the cap notification names
   its path.
 - Every flow keeps `<state>/<key>/events.jsonl`: one line per event with a time, an actor
-  (`owner`, `flow` or a gate role), an action (`arm`, `post`, `verdict`, `review`, `round`,
-  `cap`, `delivery`, `accept-delivery`, `reset`), a result and, when it applies, the round.
+  (`owner`, `flow` or a gate role), an action (`arm`, `post`, `verdict`, `gate`, `review`,
+  `round`, `cap`, `delivery`, `accept-delivery`, `reset`), a result and, when it applies, the
+  round. Timed stages (each gate prompt, the review cycle, each round sent) also carry
+  `duration_ms`, and `input_tokens`/`output_tokens` when the agent reports them (herdr does
+  not report them for gates today).
   The vocabulary is closed and there is no field for a prompt, a diff, a finding or a secret
   (an unrecognised line is ignored on read; writing never breaks the command).
   `herdr-orq report --flows [--flow-state-dir DIR]` adds counts from those logs (rounds sent,
-  caps, deliveries asked, blocked and accepted, owner actions); without `--flows` the report
-  is unchanged.
+  caps, deliveries asked, blocked and accepted, owner actions), latency per stage, tokens
+  when known, and outcome rates (reviews passed, first review passed, flows capped, mean
+  rounds, deliveries); without `--flows` the report is unchanged.
+- `herdr-orq traces [--flow KEY] [--exporter otlp|console] [--endpoint URL]` rebuilds one
+  trace per flow from `events.jsonl` (a root `herdr.flow` span and one span per event, with
+  OpenInference and OpenTelemetry GenAI attributes) and exports it. It needs the optional
+  dependency group: `uv sync --group observability`. To look at them in Phoenix, on this
+  machine only:
+
+  ```bash
+  PHOENIX_HOST=127.0.0.1 uv run --group observability phoenix serve   # leave it running
+  uv run --group observability herdr-orq traces                       # project "herdr-flow"
+  # open http://127.0.0.1:6006
+  ```
+
+  Only flows that ran after this change have an `events.jsonl` with durations.
+- `herdr-orq label-reviews` and `herdr-orq eval-reviews` label review cases and score the
+  gates against them, optionally with an OpenCode judge. See [evals/README.md](evals/README.md).
   `herdr-orq report --with-reverts [--reverts-repo OWNER/REPO]` adds the revert rate: of the
   newest 100 merged PRs (`gh pr list`, read-only; the only `gh` call the report makes and only
   with the flag), how many a PR titled `Revert "<title>"` names. It is a title heuristic, so
@@ -290,6 +338,23 @@ integrates the PRs locally and verifies them end to end.
   (`agent_call`); older journals fall back to inference, and whatever is still unknown prints
   as `n/d`, never a guess (herdr-flow's `wait --json` gives the round number but not why it
   was sent; neither recorded stream carries a cost today).
+- `herdr-orq failures [--parent DIR] [--harness ID] [--json]` reads every run's
+  `events.jsonl` and never writes: what failed, grouped by the harness id of the run's
+  `agent_call` entries (`unknown` for journals written before that field; a run whose
+  calls name two harnesses counts under both). Per harness: runs, tasks, and rates with
+  honest denominators for planning failed (runs with a `planning_failed` event, of all
+  runs), first review failed (tasks whose final `task_round` (else their highest) is above 0, i.e. a
+  correction round was sent, of the tasks with `task_round` events), capped (a
+  `task_status` change to `capped` or an `impossible` event, of the tasks the journal
+  names) and verification failed (`verification` verdicts other than `passed`, of the
+  finished attempts). Then one line per failure: run id, task (or `-`), kind and a
+  locator (the `IMPOSSIBLE/<task>.md` path, the report path, the round, or the count of
+  planning failures). `--harness ID` keeps one group (an id no run has prints an empty
+  report and exits 0); `--json` prints the same data. Only identifiers, paths and counts
+  are printed (no error, prompt or finding text), masked like the other reports. What the
+  journal cannot tell is left out: why a review failed (herdr-flow keeps the findings in
+  its inbox), and the first review of tasks on journals written before `task_round`
+  (they are not in that denominator). An unreadable journal is listed by run id only.
 - `herdr-orq down <run-id> [--cancel] [--dry-run] [--wait SECONDS]` stops a whole
   orchestration, as `herdr-flow down` stops one flow. `run`, `resume` and `verify`
   record themselves in `runs/<id>/orq.pid` (pid + process start time, so a reused pid
@@ -437,3 +502,11 @@ the loop; a change that loosens the cap or accepts a merged PR as a delivery mus
 The characterization suite never touches real state: it points `--config`, `--state-dir`,
 `HOME` and the XDG dirs into a temp dir, and shadows `herdr`, `herdr-layout`, `gh`,
 `systemd-run` and `systemctl` with a recording fake on `PATH`.
+
+## Sources
+
+- OpenTelemetry semantic conventions for generative AI: https://opentelemetry.io/docs/specs/semconv/gen-ai/
+- OpenInference semantic conventions: https://arize-ai.github.io/openinference/spec/semantic_conventions.html
+- Arize Phoenix: https://arize.com/docs/phoenix and its configuration (`PHOENIX_HOST`): https://arize.com/docs/phoenix/self-hosting/configuration
+- OpenCode CLI: https://opencode.ai/docs/cli/
+- The idea behind timing, outcome evals and traces (radar note): https://x.com/gregisenberg/status/2128546860163879229

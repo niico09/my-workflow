@@ -8,21 +8,22 @@ from herdr_kit.workspace.domain.classification import RepoKind
 from herdr_kit.workspace.domain.file_policy import SECRET_GLOBS
 
 if TYPE_CHECKING:
+    from herdr_kit.harness.domain.harness import Harness
     from herdr_kit.workspace.domain.classification import Classification
     from herdr_kit.workspace.domain.signals import RepoSignals
     from herdr_kit.workspace.domain.stack import Commands
 
 MAX_LISTED_FILES = 80
 MAX_SUMMARY_CHARS = 200
-_DIGEST_FORMAT = """\
-Answer with Markdown only, at most 150 lines, with these sections:
-## Architecture
-## Modules
-## Entry points
-## API contracts
-## Conventions
-## How to run and test
-"""
+WORKSPACE_TEMPLATES = (
+    "workspace.digest_format",
+    "workspace.digest",
+    "workspace.digest_bundle",
+    "workspace.refine",
+    "workspace.summary",
+    "workspace.folder_summary",
+)
+"""Every harness template herdr-init renders."""
 
 
 def _commands_lines(commands: Commands) -> list[str]:
@@ -30,84 +31,61 @@ def _commands_lines(commands: Commands) -> list[str]:
     return [f"- {label}: `{command}`" for label, command in pairs if command]
 
 
-def digest_prompt(name: str, classification: Classification, commands: Commands) -> str:
-    kinds = ", ".join(k.value for k in classification.kinds)
-    known = "\n".join(_commands_lines(commands)) or "- none detected"
-    return f"""\
-Write a context digest of the repository `{name}` (the current directory) for coding
-agents that will work on it later and must not re-explore it from scratch.
+def _known(classification: Classification, commands: Commands) -> dict[str, str]:
+    return {
+        "kinds": ", ".join(k.value for k in classification.kinds),
+        "known": "\n".join(_commands_lines(commands)) or "- none detected",
+    }
 
-Known so far: kinds {kinds}. Commands:
-{known}
 
-Explore with read-only tools. Never open, quote or describe files matching
-{", ".join(SECRET_GLOBS)}. Do not modify anything.
-
-{_DIGEST_FORMAT}"""
+def digest_prompt(
+    name: str, classification: Classification, commands: Commands, harness: Harness
+) -> str:
+    return harness.render(
+        "workspace.digest",
+        name=name,
+        secret_globs=", ".join(SECRET_GLOBS),
+        digest_format=harness.render("workspace.digest_format"),
+        **_known(classification, commands),
+    )
 
 
 def digest_bundle_prompt(
-    name: str, classification: Classification, commands: Commands, bundle: str
+    name: str, classification: Classification, commands: Commands, bundle: str, harness: Harness
 ) -> str:
     """The digest prompt for a backend without tools: the material is in the prompt."""
-    kinds = ", ".join(k.value for k in classification.kinds)
-    known = "\n".join(_commands_lines(commands)) or "- none detected"
-    return f"""\
-Write a context digest of the repository `{name}` for coding agents that will work on it
-later and must not re-explore it from scratch.
-
-Known so far: kinds {kinds}. Commands:
-{known}
-
-You have no tools. Use only the material below (a file tree and the heads of selected
-files); say so where it is not enough instead of guessing.
-
-<repository>
-{bundle}
-</repository>
-
-{_DIGEST_FORMAT}"""
+    return harness.render(
+        "workspace.digest_bundle",
+        name=name,
+        bundle=bundle,
+        digest_format=harness.render("workspace.digest_format"),
+        **_known(classification, commands),
+    )
 
 
-def refine_prompt(name: str, signals: RepoSignals, classification: Classification) -> str:
+def refine_prompt(
+    name: str, signals: RepoSignals, classification: Classification, harness: Harness
+) -> str:
     files = sorted(signals.files)[:MAX_LISTED_FILES]
     deps = sorted({d for m in signals.manifests for d in m.dependencies})
     scripts = sorted({s for m in signals.manifests for s in m.scripts})
-    allowed = ", ".join(k.value for k in RepoKind)
-    return f"""\
-Classify the repository `{name}` from these names (no file contents are given).
-A repository may have several kinds. Allowed kinds: {allowed}.
-A rule-based classifier guessed: {", ".join(k.value for k in classification.kinds)}.
-
-Files near the root: {", ".join(files) or "none"}
-Dependencies: {", ".join(deps) or "none"}
-Scripts: {", ".join(scripts) or "none"}
-
-Return only JSON: {{"kinds": ["<kind>", ...]}}
-"""
+    return harness.render(
+        "workspace.refine",
+        name=name,
+        allowed=", ".join(k.value for k in RepoKind),
+        guessed=", ".join(k.value for k in classification.kinds),
+        files=", ".join(files) or "none",
+        deps=", ".join(deps) or "none",
+        scripts=", ".join(scripts) or "none",
+    )
 
 
-def summary_prompt(path: str, text: str) -> str:
-    return f"""\
-Summarize this document in at most two sentences: what it is and what it is for.
-Answer with the summary only.
-
-Document `{path}`:
-<document>
-{text}
-</document>
-"""
+def summary_prompt(path: str, text: str, harness: Harness) -> str:
+    return harness.render("workspace.summary", path=path, text=text)
 
 
-def folder_summary_prompt(path: str, bundle: str) -> str:
-    return f"""\
-Summarize this folder `{path}` in at most two sentences: what it is and what it is for.
-You only get its file names and a few small prose files. Answer with the summary only.
-
-<folder>
-{bundle}
-</folder>
-"""
+def folder_summary_prompt(path: str, bundle: str, harness: Harness) -> str:
+    return harness.render("workspace.folder_summary", path=path, bundle=bundle)
 
 
 def deterministic_digest(

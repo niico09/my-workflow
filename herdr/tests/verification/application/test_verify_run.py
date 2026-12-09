@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
+from support.harness import builtin_harness
 from support.orchestration_fakes import FakeNotifier, InMemoryRunStore, TickingClock
 from support.planning_fakes import ScriptedRunner
 from support.planning_fixtures import plan, task
@@ -102,6 +103,7 @@ class World:
                 self.executor,
                 guard=GuardE2eTest(self.inspector, self.analyzer),
                 timeout_s=900.0,
+                harness=builtin_harness(),
             ),
             env=self.env,
         )
@@ -668,6 +670,9 @@ def test_a_stack_that_did_not_come_up_has_no_e2e_result() -> None:
     assert journaled(world, "e2e_result") == []
 
 
+HARNESS_ID = str(builtin_harness().id)
+
+
 def test_every_answered_e2e_agent_call_journals_its_role_and_reported_usage() -> None:
     world = World(executor=FakeE2eExecutor(exit_code=1))
     world.planner.usage = AgentUsage(900, 120, 0.2)
@@ -679,10 +684,23 @@ def test_every_answered_e2e_agent_call_journals_its_role_and_reported_usage() ->
         {
             "role": "e2e_brief",
             "backend": "claude",
+            "harness": HARNESS_ID,
             "input_tokens": "900",
             "output_tokens": "120",
             "cost_usd": "0.2",
         },
-        {"role": "e2e_draft", "backend": "pi", "input_tokens": "5000", "output_tokens": "800"},
-        {"role": "e2e_repair", "backend": "pi", "input_tokens": "5000", "output_tokens": "800"},
+        {
+            "role": "e2e_draft",
+            "backend": "pi",
+            "harness": HARNESS_ID,
+            "input_tokens": "5000",
+            "output_tokens": "800",
+        },
+        {
+            "role": "e2e_repair",
+            "backend": "pi",
+            "harness": HARNESS_ID,
+            "input_tokens": "5000",
+            "output_tokens": "800",
+        },
     ]

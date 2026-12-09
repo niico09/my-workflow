@@ -17,7 +17,8 @@ out when its value is unknown (never written as ``0`` or an empty string). The k
   ``repair`` not_needed/not_run/blocked/passed/failed, ``repair_exit_code``, ``final``),
   ``guard``, ``verification`` (``verdict``, ``report``);
 * any agent: ``agent_call`` (``role`` planner/e2e_brief/e2e_draft/e2e_repair, ``backend``,
-  and ``model``, ``input_tokens``, ``output_tokens``, ``cost_usd`` only when the backend
+  ``harness`` (``<name>@<version>+<digest>``) on journals written since it existed, and
+  ``model``, ``input_tokens``, ``output_tokens``, ``cost_usd`` only when the backend
   reported them).
 
 ``herdr-orq report`` reads all of these and falls back to inference on journals written
@@ -60,13 +61,16 @@ class JournalEntry:
         )
 
 
-def agent_call_detail(role: str, result: AgentResult) -> dict[str, str]:
+def agent_call_detail(role: str, result: AgentResult, harness: str | None = None) -> dict[str, str]:
     """The ``agent_call`` journal detail of one answered call.
 
-    ``role`` and ``backend`` always; ``model``, ``input_tokens``, ``output_tokens`` and
+    ``role`` and ``backend`` always; ``harness`` (the id of the harness whose prompt was
+    sent) when the caller knows it; ``model``, ``input_tokens``, ``output_tokens`` and
     ``cost_usd`` only when the backend reported them (absent means unknown, never zero).
     """
     detail = {"role": role, "backend": result.backend}
+    if harness:
+        detail["harness"] = harness
     optional = {
         "model": result.model,
         "input_tokens": result.usage.input_tokens,

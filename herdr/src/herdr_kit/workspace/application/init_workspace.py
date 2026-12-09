@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING
 from herdr_kit.shared.ports.agent_runner import AgentPolicyUnsupported, AgentRunnerError
 from herdr_kit.workspace.application.doc_index import Action, DocIndexer
 from herdr_kit.workspace.application.folder_index import FolderIndexer
-from herdr_kit.workspace.application.llm_steps import LlmSteps
 from herdr_kit.workspace.application.prompts import deterministic_digest
 from herdr_kit.workspace.application.repo_bundle import RepoBundler
 from herdr_kit.workspace.domain.classification import Confidence, classify
@@ -35,10 +34,10 @@ from herdr_kit.workspace.domain.qa import detect_qa_harness
 from herdr_kit.workspace.domain.stack import detect_commands, detect_stack
 
 if TYPE_CHECKING:
-    from herdr_kit.shared.ports.agent_runner import AgentRunner
     from herdr_kit.shared.ports.clock import WallClock
     from herdr_kit.workspace.application.doc_index import DocPlan
     from herdr_kit.workspace.application.folder_index import FolderPlan
+    from herdr_kit.workspace.application.llm_steps import LlmSteps
     from herdr_kit.workspace.application.ports import (
         DocSource,
         GitState,
@@ -104,14 +103,14 @@ class InitWorkspace:
         parent_dir: str,
         ports: WorkspacePorts,
         clock: WallClock,
-        runner: AgentRunner | None = None,
+        llm: LlmSteps | None = None,
     ) -> None:
-        """``runner`` ``None`` means ``--no-llm``: every text is derived deterministically."""
+        """``llm`` ``None`` means ``--no-llm``: every text is derived deterministically."""
         self._parent_dir = parent_dir
         self._scanner = ports.scanner
         self._store = ports.store
         self._clock = clock
-        self._llm = LlmSteps(runner) if runner is not None else None
+        self._llm = llm
         self._docs = DocIndexer(ports.docs, self._llm, parent_dir)
         self._folders = FolderIndexer(ports.docs, self._llm, parent_dir)
         self._bundler = RepoBundler(ports.repo_files)

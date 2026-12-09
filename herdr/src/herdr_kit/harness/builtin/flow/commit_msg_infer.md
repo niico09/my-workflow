@@ -1,0 +1,1 @@
+deducí el formato del mensaje (hook commit-msg en .husky/ o .git/hooks, commitlint, `git log --oneline -20`) y respetalo; si pide una key de tarjeta y no la tenés, deducila de la rama o del contexto de la tarea

@@ -35,6 +35,7 @@ from herdr_kit.shared.ports.agent_runner import (
 from herdr_kit.verification.application.guard import rejection
 from herdr_kit.verification.application.ports import E2eRunError, GuardError
 from herdr_kit.verification.application.prompts import (
+    VERIFICATION_TEMPLATES,
     brief_prompt,
     e2e_agent_prompt,
     e2e_repair_prompt,
@@ -52,6 +53,7 @@ from herdr_kit.verification.domain.guard import DRAFT, REPAIR, GuardOutcome
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from herdr_kit.harness.domain.harness import Harness
     from herdr_kit.orchestration.domain.run import RunState
     from herdr_kit.planning.domain.plan import Plan
     from herdr_kit.shared.ports.agent_runner import AgentRunner
@@ -83,7 +85,7 @@ class E2eDraft:
 
 
 class RunE2e:
-    def __init__(
+    def __init__(  # noqa: PLR0913 (ports and settings of one use case)
         self,
         planner: AgentRunner,
         executor_agent: AgentRunner,
@@ -91,12 +93,21 @@ class RunE2e:
         *,
         guard: GuardE2eTest,
         timeout_s: float,
+        harness: Harness,
     ) -> None:
+        """Raises :class:`HarnessError` when ``harness`` lacks a verification template."""
+        harness.require(VERIFICATION_TEMPLATES)
+        self._harness = harness
         self._planner = planner
         self._agent = executor_agent
         self._runner = runner
         self._guard = guard
         self._timeout_s = timeout_s
+
+    @property
+    def harness_id(self) -> str:
+        """The id of the harness this step renders its prompts from."""
+        return str(self._harness.id)
 
     def draft(
         self,
@@ -118,14 +129,16 @@ class RunE2e:
         draft = replace(draft, command=command)
         try:
             answered = self._planner.run(
-                AgentRequest(brief_prompt(plan, state, qa_contract), front_worktree)
+                AgentRequest(brief_prompt(plan, state, qa_contract, self._harness), front_worktree)
             )
         except AgentRunnerError as exc:
             return replace(draft, blocked=_failed(draft, f"E2E brief: {exc}"))
         brief = answered.text
         draft = replace(draft, calls=(AgentCall("e2e_brief", answered),))
         evidence.write_text(BRIEF, brief)
-        prompt = e2e_agent_prompt(brief, state, test_file=test_file, command=command)
+        prompt = e2e_agent_prompt(
+            brief, state, test_file=test_file, command=command, harness=self._harness
+        )
         return self._guarded_step(draft, prompt, evidence, round_=DRAFT)
 
     def judge(self, draft: E2eDraft, evidence: Evidence) -> E2eOutcome:
@@ -173,7 +186,10 @@ class RunE2e:
         log = evidence.read_text(f"{FIRST}/run.log") or failed.detail
         tail = "\n".join(log.splitlines()[-RUN_LOG_TAIL:])
         prompt = e2e_repair_prompt(
-            test_file=draft.test_file, command=draft.command, failure=redact(tail)
+            test_file=draft.test_file,
+            command=draft.command,
+            failure=redact(tail),
+            harness=self._harness,
         )
         return self._guarded_step(replace(draft, repaired=True), prompt, evidence, round_=REPAIR)
 

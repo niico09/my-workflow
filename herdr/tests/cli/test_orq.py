@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+from importlib.resources import as_file, files
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -739,3 +741,59 @@ def test_down_of_a_finished_run_does_not_suggest_resume(
     out = capsys.readouterr().out
     assert "resume" not in out
     assert f"run {run_id} stopped (cancelled)" in out
+
+
+def custom_harness(tmp_path: Path, version: str) -> Path:
+    """A copy of the bundled harness under another version."""
+    with as_file(files("herdr_kit.harness").joinpath("builtin")) as builtin:
+        target = tmp_path / f"harness-v{version}"
+        shutil.copytree(builtin, target)
+    manifest = target / "harness.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace('version = "1"', f'version = "{version}"'),
+        encoding="utf-8",
+    )
+    return target
+
+
+def journaled_harnesses(harness: Harness) -> list[str]:
+    journal = harness.parent / ".herdr" / "runs" / harness.run_ids()[0] / "events.jsonl"
+    entries = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    return [e["detail"].get("harness", "-") for e in entries if e["kind"] == "agent_call"]
+
+
+def test_plan_journals_the_bundled_harness_by_default(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, ScriptedRunners(claude=[VALID_ANSWER, BRIEF]))
+
+    assert harness.plan() == EXIT_OK
+
+    assert [h.split("+")[0] for h in journaled_harnesses(harness)] == ["herdr@1"]
+
+
+def test_plan_uses_the_harness_dir_given_by_option_over_the_environment(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, ScriptedRunners(claude=[VALID_ANSWER, BRIEF]))
+    harness.environ["HERDR_HARNESS"] = str(custom_harness(tmp_path, "2"))
+
+    assert harness.plan("--harness", str(custom_harness(tmp_path, "3"))) == EXIT_OK
+
+    assert [h.split("+")[0] for h in journaled_harnesses(harness)] == ["herdr@3"]
+
+
+def test_plan_uses_the_harness_dir_from_the_environment(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, ScriptedRunners(claude=[VALID_ANSWER, BRIEF]))
+    harness.environ["HERDR_HARNESS"] = str(custom_harness(tmp_path, "2"))
+
+    assert harness.plan() == EXIT_OK
+
+    assert [h.split("+")[0] for h in journaled_harnesses(harness)] == ["herdr@2"]
+
+
+def test_plan_with_an_unreadable_harness_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    harness = Harness(tmp_path, ScriptedRunners(claude=[VALID_ANSWER, BRIEF]))
+
+    assert harness.plan("--harness", str(tmp_path / "nope")) == EXIT_USAGE
+
+    assert "harness.toml" in capsys.readouterr().err
+    assert not (harness.parent / ".herdr" / "runs").exists()

@@ -1,0 +1,6 @@
+[Herdr flow] Regla del flow: NO commitees hasta que `herdr-flow gate demo@feat/x` devuelva 0. Cuando termines un cambio, terminá el turno sin commitear: la review (qa + review) corre sola sobre tu diff sin commitear y te llegan los hallazgos o el OK con las instrucciones de commit, push y PR. Nunca mergees ni hagas force push. No uses comandos destructivos (rm -rf, git clean, reset --hard) ni para limpiar temporales: dejalos en /tmp, así no quedás esperando una confirmación humana.
+
+=== task ===
+# Login
+
+Add the login form.

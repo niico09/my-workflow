@@ -8,3 +8,6 @@ htmlcov/
 dist/
 .hypothesis/
 .import_linter_cache/
+# Review evals: the local golden set (it may hold other organizations' code) and run reports.
+evals/local/
+evals/runs/

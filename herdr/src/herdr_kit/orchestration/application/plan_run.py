@@ -141,7 +141,12 @@ class PlanRun:
         return RunPlanningError(run_id, exc)
 
     def _record_call(self, run_id: RunId, result: AgentResult) -> None:
-        self._journal(run_id, self._clock.now(), "agent_call", agent_call_detail("planner", result))
+        self._journal(
+            run_id,
+            self._clock.now(),
+            "agent_call",
+            agent_call_detail("planner", result, self._planner.harness_id),
+        )
 
     def _record_switch(self, run_id: RunId, switch: BackendSwitch) -> None:
         now = self._clock.now()
