@@ -9,6 +9,7 @@ before that field). Read-only: nothing is written and no agent, flow or herdr is
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from herdr_kit.cli.exit_codes import EXIT_OK
@@ -49,23 +50,47 @@ def run_failures(
     store: FilesystemRunStore, args: argparse.Namespace, out: Callable[[str], None] = print
 ) -> int:
     """A run whose journal cannot be read is skipped and listed by id (never its content)."""
-    journals: list[RunJournal] = []
-    skipped: list[str] = []
-    ids = store.list_ids()
-    for run_id in ids:
-        try:
-            journals.append(RunJournal(str(run_id), store.events(run_id)))
-        except UNREADABLE:
-            skipped.append(str(run_id))
-    report = mine_failures(journals, harness=args.harness)
+    journals = load_journals(store)
+    report = mine_failures(journals.readable, harness=args.harness)
     if args.json:
-        document = {**report.to_document(), "harness_filter": args.harness, "skipped": skipped}
+        document = {
+            **report.to_document(),
+            "harness_filter": args.harness,
+            "skipped": list(journals.skipped),
+        }
         out(json.dumps(document, indent=1, ensure_ascii=False))
         return EXIT_OK
-    out(render_failures(report, runs=len(ids), harness=args.harness))
-    for run_id in skipped:
-        out(f"{run_id}  unreadable journal (skipped)")
+    out(render_failures(report, runs=journals.total, harness=args.harness))
+    out_skipped(journals, out)
     return EXIT_OK
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedJournals:
+    """Every run's journal under a parent: the readable ones and the ids of the others."""
+
+    readable: tuple[RunJournal, ...]
+    skipped: tuple[str, ...]
+
+    @property
+    def total(self) -> int:
+        return len(self.readable) + len(self.skipped)
+
+
+def load_journals(store: FilesystemRunStore) -> LoadedJournals:
+    readable: list[RunJournal] = []
+    skipped: list[str] = []
+    for run_id in store.list_ids():
+        try:
+            readable.append(RunJournal(str(run_id), store.events(run_id)))
+        except UNREADABLE:
+            skipped.append(str(run_id))
+    return LoadedJournals(tuple(readable), tuple(skipped))
+
+
+def out_skipped(journals: LoadedJournals, out: Callable[[str], None]) -> None:
+    for run_id in journals.skipped:
+        out(f"{run_id}  unreadable journal (skipped)")
 
 
 def render_failures(report: FailureReport, *, runs: int, harness: str | None) -> str:
