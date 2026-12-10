@@ -37,11 +37,19 @@ def _dump(document: object) -> str:
 
 
 class FilesystemRunStore:
-    def __init__(self, parent: Path, *, on_create: Callable[[RunId], None] | None = None) -> None:
+    def __init__(
+        self,
+        parent: Path,
+        *,
+        on_create: Callable[[RunId], None] | None = None,
+        on_event: Callable[[RunId, JournalEntry], None] | None = None,
+    ) -> None:
         """``on_create`` runs once a new run's folder and state exist (herdr-orq claims
-        the run there, before planning starts)."""
+        the run there, before planning starts); ``on_event`` runs after each journal
+        entry is appended (herdr-orq prints its progress there)."""
         self._root = parent.resolve() / ".herdr" / "runs"
         self._on_create = on_create
+        self._on_event = on_event
 
     def run_dir(self, run_id: RunId) -> Path:
         return self._root / str(run_id)
@@ -130,6 +138,8 @@ class FilesystemRunStore:
         line = json.dumps(entry.to_document(), ensure_ascii=False)
         with (self.run_dir(run_id) / EVENTS_FILE).open("a", encoding="utf-8") as journal:
             journal.write(line + "\n")
+        if self._on_event is not None:
+            self._on_event(run_id, entry)
 
     def events(self, run_id: RunId) -> list[JournalEntry]:
         path = self.run_dir(run_id) / EVENTS_FILE

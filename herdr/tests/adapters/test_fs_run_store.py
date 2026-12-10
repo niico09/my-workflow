@@ -159,3 +159,20 @@ def test_write_impossible_puts_the_file_under_the_run_and_returns_its_path(tmp_p
     expected = tmp_path / ".herdr" / "runs" / str(created.run_id) / "IMPOSSIBLE" / "t1.md"
     assert path == str(expected)
     assert expected.read_text(encoding="utf-8") == "# IMPOSSIBLE\n"
+
+
+def test_on_event_sees_each_entry_after_it_is_journaled(tmp_path: Path) -> None:
+    seen: list[tuple[RunId, JournalEntry, int]] = []
+    store = FilesystemRunStore(tmp_path)
+    first = state()
+    store.create(first)
+
+    def on_event(run_id: RunId, entry: JournalEntry) -> None:
+        seen.append((run_id, entry, len(store.events(run_id))))
+
+    watched = FilesystemRunStore(tmp_path, on_event=on_event)
+    entry = JournalEntry("2026-12-10T10:00:00+00:00", "transition", {"from": "a", "to": "b"})
+    watched.append_event(first.run_id, entry)
+
+    assert seen == [(first.run_id, entry, 2)]  # "created", then this entry
+    assert store.events(first.run_id)[-1] == entry
