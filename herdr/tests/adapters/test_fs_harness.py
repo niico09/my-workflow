@@ -8,9 +8,12 @@ import pytest
 
 from herdr_kit.adapters.fs_harness import (
     HARNESS_ENV,
+    HarnessExistsError,
     load_builtin_harness,
     load_harness,
     load_selected_harness,
+    selected_harness_dir,
+    write_harness_variant,
 )
 from herdr_kit.harness.domain.harness import HarnessError
 
@@ -82,3 +85,89 @@ def test_selection_prefers_the_option_then_the_environment_then_the_bundle(
     assert load_selected_harness(None, env).render("plan", task="x") == "Env: x"
     assert load_selected_harness(None, {}).id.name == "herdr"
     assert load_selected_harness("", {HARNESS_ENV: ""}).id.name == "herdr"
+
+
+def write_two_templates(root: Path) -> Path:
+    write_harness(root)
+    (root / "prompts" / "fix.md").write_text("Fix $findings\n", encoding="utf-8")
+    (root / "notes.txt").write_text("not a template\n", encoding="utf-8")
+    manifest = root / "harness.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8")
+        + '\n[templates.fix]\nfile = "prompts/fix.md"\nplaceholders = ["findings"]\n',
+        encoding="utf-8",
+    )
+    return root
+
+
+def siblings(path: Path) -> list[str]:
+    return sorted(p.name for p in path.parent.iterdir())
+
+
+def test_selected_harness_dir_follows_the_same_selection(tmp_path: Path) -> None:
+    option = write_harness(tmp_path / "option")
+    env = {HARNESS_ENV: str(write_harness(tmp_path / "env"))}
+
+    with selected_harness_dir(str(option), env) as root:
+        assert root == option.resolve()
+    with selected_harness_dir(None, env) as root:
+        assert root == (tmp_path / "env").resolve()
+    with selected_harness_dir("", {}) as root:
+        assert load_harness(root).id == load_builtin_harness().id
+
+
+def test_a_variant_copies_the_source_replaces_templates_and_bumps_the_version(
+    tmp_path: Path,
+) -> None:
+    source = write_two_templates(tmp_path / "source")
+    out = tmp_path / "candidates" / "next"
+
+    written = write_harness_variant(source, out, version="3", texts={"plan": "Plan: $task"})
+
+    loaded = load_harness(out)
+    assert written.id == loaded.id
+    assert (loaded.id.name, loaded.id.version) == ("mine", "3")
+    assert loaded.render("plan", task="x") == "Plan: x"
+    assert (out / "prompts" / "plan.md").read_text(encoding="utf-8") == "Plan: $task\n"
+    for unchanged in ("prompts/fix.md", "notes.txt"):
+        assert (out / unchanged).read_bytes() == (source / unchanged).read_bytes()
+    assert 'version = "3"' in (out / "harness.toml").read_text(encoding="utf-8")
+    assert load_harness(source).id.version == "2"
+    assert siblings(out) == ["next"]
+
+
+def test_an_existing_out_is_refused_and_left_untouched(tmp_path: Path) -> None:
+    source = write_harness(tmp_path / "source")
+    out = tmp_path / "out"
+    out.mkdir()
+
+    with pytest.raises(HarnessExistsError, match="already exists"):
+        write_harness_variant(source, out, version="3", texts={"plan": "Plan: $task"})
+
+    assert list(out.iterdir()) == []
+
+
+def test_an_out_inside_the_source_is_refused(tmp_path: Path) -> None:
+    source = write_harness(tmp_path / "source")
+
+    with pytest.raises(HarnessError, match="inside"):
+        write_harness_variant(source, source / "next", version="3", texts={"plan": "P $task"})
+
+    assert not (source / "next").exists()
+
+
+@pytest.mark.parametrize(
+    ("texts", "message"),
+    [({"missing": "x"}, "no template: missing"), ({"plan": "Plan: $other"}, "undeclared")],
+)
+def test_a_variant_that_does_not_load_writes_nothing(
+    tmp_path: Path, texts: dict[str, str], message: str
+) -> None:
+    source = write_harness(tmp_path / "source")
+    out = tmp_path / "out" / "next"
+
+    with pytest.raises(HarnessError, match=message):
+        write_harness_variant(source, out, version="3", texts=texts)
+
+    assert not out.exists()
+    assert not out.parent.exists() or list(out.parent.iterdir()) == []

@@ -368,6 +368,31 @@ integrates the PRs locally and verifies them end to end.
   differ; an unreadable journal is listed by run id only. Like `failures`, a run whose
   agent calls name both ids counts for both, and `unknown` (pre-harness journals) is a
   valid id.
+- `herdr-orq propose --out DIR [--harness DIR] [--parent DIR] [--model M] [--pi-model M]
+  [--json]` writes a candidate harness for `gate` to judge. The source harness is
+  selected like everywhere else (`--harness`, else `HERDR_HARNESS`, else the bundled
+  one); its id picks its failures from the journals (the same mining as `failures`).
+  Each failure kind that occurred selects the templates a proposal may rewrite:
+  `planning_failed` -> `planning.plan`, `planning.repair`; `verification_failed` ->
+  `verification.brief`, `verification.guard_rules`, `verification.e2e_agent`,
+  `verification.e2e_repair`; `first_review_failed` and `capped` ->
+  `flow.developer_contract`, `flow.findings`. Review gates and control signals
+  (`flow.gate_*`, `flow.findings_approved`, `flow.findings_apply`, PR, stacked, commit
+  message, delivery, onboarding and orchestrator texts, every `workspace.*`) are never
+  rewritten. The planner's LLM (Claude, pi on a quota) gets the failure report
+  (identifiers, paths, counts), the masked text of up to 5 `IMPOSSIBLE/<task>.md` files
+  of capped tasks (2000 characters each, only from the parent's run folders) and each
+  target template with its placeholders; the prompt that asks it lives in code, not in
+  the harness. Its answer must be `{"templates": {...}, "rationale": "..."}` naming only
+  target keys and keeping every placeholder; anything else is refused (exit 1, the key
+  named, no text echoed) and nothing is written. The candidate is the source copied,
+  the changed templates replaced and `version` bumped (`1` -> `2`, `1.4` -> `1.5`, else
+  `.1` appended), built beside `--out` and moved there only once it loads. An existing
+  `--out` is refused before the LLM is called. It prints the new id, the changed keys,
+  the rationale and the next steps: `diff -r <source> <out>`, runs with
+  `--harness <out>`, then `herdr-orq gate --baseline <old id> --candidate <new id>`
+  (`--json` prints the same data). Exit codes: 0 written, 16 no failures for that
+  harness (no LLM call), 1 usage or refused answer, 10 LLM failure. Nothing is promoted.
 - `herdr-orq down <run-id> [--cancel] [--dry-run] [--wait SECONDS]` stops a whole
   orchestration, as `herdr-flow down` stops one flow. `run`, `resume` and `verify`
   record themselves in `runs/<id>/orq.pid` (pid + process start time, so a reused pid
@@ -485,7 +510,8 @@ Exit codes: `0` done, `1` usage/config error (missing manifest, bad ticket, unkn
 run, no herdr workspace, a development repo without base branch, ambiguous QA client),
 `7` dispatch timeout, `9` plan still invalid after the repair round, `10` LLM backend
 failure, `11` a task was capped or failed, `13` verification failed (merge conflict, a
-PR head that cannot be integrated, QA stack, test guard, E2E; see `report.md`), `130` interrupted. After `7`, `9`, `10` or `130` the
+PR head that cannot be integrated, QA stack, test guard, E2E; see `report.md`), `14`/`15`
+`gate` not promoted/insufficient runs, `16` `propose` found nothing to propose, `130` interrupted. After `7`, `9`, `10` or `130` the
 run is kept and `herdr-orq resume <run-id>` continues it; after `11`, `herdr-orq resume
 <run-id>` re-checks the capped/failed flows once a human decided on them; after `13`,
 `herdr-orq verify <run-id>` verifies it again.
