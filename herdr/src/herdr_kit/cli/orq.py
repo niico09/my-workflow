@@ -35,9 +35,9 @@ its worktree as a tab of that workspace. ``max_parallel`` defaults to flow.json'
 ``defaults.max_parallel`` (3 when absent).
 Exit codes: 0 done, 1 usage/config error, 7 dispatch timeout, 9 plan invalid after the
 repair round, 10 LLM backend failure, 11 a task was capped or failed, 13 verification
-failed (conflict, stack, E2E), 130 interrupted. Every run stays resumable; a run that
-failed on capped or failed tasks is re-checked by ``resume``, and a run whose
-verification failed can be verified again.
+failed (conflict, stack, E2E), 14-15 ``gate``, 16 ``propose`` had nothing to propose,
+130 interrupted. Every run stays resumable; a run that failed on capped or failed tasks
+is re-checked by ``resume``, and a run whose verification failed can be verified again.
 """
 
 from __future__ import annotations
@@ -80,6 +80,7 @@ from herdr_kit.cli.exit_codes import (
     EXIT_HERDR,
     EXIT_INTERRUPTED,
     EXIT_LOCKED,
+    EXIT_NOTHING_TO_PROPOSE,
     EXIT_OK,
     EXIT_PLAN_INVALID,
     EXIT_RUN_FAILED,
@@ -90,6 +91,7 @@ from herdr_kit.cli.exit_codes import (
 from herdr_kit.cli.orq_evals import add_eval_parser, add_label_parser, run_eval, run_label
 from herdr_kit.cli.orq_failures import add_failures_parser, run_failures
 from herdr_kit.cli.orq_gate import add_gate_parser, run_gate
+from herdr_kit.cli.orq_propose import add_propose_parser, run_propose
 from herdr_kit.cli.orq_report import add_report_parser, run_report
 from herdr_kit.cli.orq_traces import add_traces_parser, run_traces
 from herdr_kit.flow.domain.config import DEFAULT_MAX_PARALLEL
@@ -108,6 +110,7 @@ from herdr_kit.orchestration.application.ports import (
     RunHolders,
     RunNotFoundError,
 )
+from herdr_kit.orchestration.application.propose_harness import NothingToProposeError
 from herdr_kit.orchestration.application.resume import (
     NothingToResumeError,
     ResumeRun,
@@ -336,6 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_report_parser(commands)
     add_failures_parser(commands)
     add_gate_parser(commands)
+    add_propose_parser(commands)
     add_traces_parser(commands)
     add_label_parser(commands)
     add_eval_parser(commands)
@@ -794,11 +798,36 @@ def _down(command: _Command) -> int:
     return EXIT_HERDR if outcome.failed else EXIT_OK
 
 
+def _propose(command: _Command) -> int:
+    runner = command.deps.runners(command.args)(_warn_proposer_switch, fallback_active=False)
+    try:
+        return run_propose(
+            command.store,
+            command.args,
+            parent=command.parent,
+            environ=command.deps.environ,
+            runner=runner,
+        )
+    except NothingToProposeError as exc:
+        return _fail(str(exc), EXIT_NOTHING_TO_PROPOSE)
+    except AgentRunnerError as exc:
+        return _fail(str(exc), EXIT_AGENT)
+
+
+def _warn_proposer_switch(switch: BackendSwitch) -> None:
+    print(
+        f"{PROG}: {switch.from_backend} hit a quota ({switch.reason}); the proposal "
+        f"continues with {switch.to_backend}",
+        file=sys.stderr,
+    )
+
+
 _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "down": _down,
     "report": _report,
     "failures": lambda command: run_failures(command.store, command.args),
     "gate": lambda command: run_gate(command.store, command.args),
+    "propose": _propose,
     "traces": lambda command: run_traces(command.args),
     "label-reviews": lambda command: run_label(command.args),
     "eval-reviews": lambda command: run_eval(command.args),

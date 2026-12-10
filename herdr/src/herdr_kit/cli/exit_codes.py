@@ -37,3 +37,5 @@ EXIT_NOT_PROMOTED = 14
 """``herdr-orq gate``: the candidate harness regressed a failure rate or improved none."""
 EXIT_INSUFFICIENT = 15
 """``herdr-orq gate``: a harness has fewer runs than ``--min-runs``; nothing was decided."""
+EXIT_NOTHING_TO_PROPOSE = 16
+"""``herdr-orq propose``: the harness has no failures in the journals; no LLM was called."""

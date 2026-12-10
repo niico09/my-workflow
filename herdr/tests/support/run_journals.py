@@ -29,10 +29,14 @@ SECRET = "ANTHROPIC_API_KEY=sk-abcdefghijklmnopqrstuvwx"  # noqa: S105 (a fake s
 Event = tuple[str, dict[str, str]]
 
 
-def read_only_deps() -> OrqDependencies:
-    """Nothing here is used by the read-only commands: they only read the run journals."""
+def read_only_deps(runners: ScriptedRunners | None = None) -> OrqDependencies:
+    """Nothing here is used by the read-only commands: they only read the run journals.
+
+    ``runners`` scripts the LLM for the journal commands that call one (``propose``).
+    """
+    scripted = runners or ScriptedRunners()
     return OrqDependencies(
-        runners=lambda _args: ScriptedRunners(),
+        runners=lambda _args: scripted,
         notifier=FakeNotifier(),
         clock=TickingClock(),
         load_config=load_optional_flow_config,
