@@ -350,6 +350,44 @@ def test_run_yes_dispatches_three_tasks_with_a_stacked_base_and_verifies_them(
     assert "every task has an open PR; verifying" in out
 
 
+def test_run_prints_each_journal_event_on_stderr_and_keeps_stdout_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    harness = Harness(tmp_path, ScriptedRunners(claude=[THREE_TASKS, BRIEF]))
+    harness.flows.polls = {
+        T1: [pr("https://gh/acme-be/pull/1")],
+        T2: [pr("https://gh/acme-fe/pull/2")],
+        T3: [pr("https://gh/acme-be/pull/3")],
+    }
+
+    assert run_task(harness, "--yes", "--poll", "5") == EXIT_OK
+
+    captured = capsys.readouterr()
+    assert "] phase planning -> planned" in captured.err
+    assert "] planner answered (claude " in captured.err
+    assert "] t1: pending -> armed" in captured.err
+    assert "] verification passed: " in captured.err
+    assert "herdr-orq [" not in captured.out
+    [run_id] = harness.run_ids()
+    events = harness.parent / ".herdr" / "runs" / run_id / "events.jsonl"
+    journaled = len(events.read_text(encoding="utf-8").splitlines())
+    assert captured.err.count("herdr-orq [") == journaled
+
+
+def test_read_only_commands_print_no_progress(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    harness = Harness(tmp_path, ScriptedRunners(claude=[THREE_TASKS]))
+    assert harness.run("plan", "Agregar favoritos", "--parent", str(harness.parent)) == EXIT_OK
+    capsys.readouterr()
+    [run_id] = harness.run_ids()
+
+    assert harness.run("show", run_id, "--parent", str(harness.parent)) == EXIT_OK
+    assert harness.run("report", run_id, "--parent", str(harness.parent)) == EXIT_OK
+
+    assert "herdr-orq [" not in capsys.readouterr().err
+
+
 def test_run_takes_max_parallel_from_flow_json(tmp_path: Path) -> None:
     harness = Harness(tmp_path, ScriptedRunners(claude=[THREE_TASKS, BRIEF]))
     config = json.loads((tmp_path / "flow.json").read_text(encoding="utf-8"))

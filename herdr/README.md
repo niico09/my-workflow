@@ -230,6 +230,12 @@ integrates the PRs locally and verifies them end to end.
   developer agent will receive) and `events.jsonl` (append-only journal of transitions
   and backend switches). A switch to `pi` is also announced as a herdr notification
   (best effort).
+- Progress: `plan`, `run`, `resume` and `verify` print one line on stderr for each event
+  their run journals (`herdr-orq [HH:MM:SS] phase planning -> planned`, `t1: pending ->
+  armed`, `t1: round 1 (developing)`, `planner answered (claude opus, 6213 output
+  tokens)`, `verification passed: <report>`...), so a long wait is never silent. stdout,
+  and so `--json`, is unchanged; only identifiers, states and counts are printed, masked
+  like the reports. `show`, `list`, `report`, `failures` and `gate` print no progress.
 - `herdr-orq run "<task>" [plan options] [--yes] [--max-parallel N] [--poll S=30]
   [--timeout S]` plans, prints the plan, asks for confirmation on a terminal (`--yes`
   skips it; without a terminal `--yes` is required), then dispatches and waits:

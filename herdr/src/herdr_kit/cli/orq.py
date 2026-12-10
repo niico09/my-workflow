@@ -91,6 +91,7 @@ from herdr_kit.cli.exit_codes import (
 from herdr_kit.cli.orq_evals import add_eval_parser, add_label_parser, run_eval, run_label
 from herdr_kit.cli.orq_failures import add_failures_parser, run_failures
 from herdr_kit.cli.orq_gate import add_gate_parser, run_gate
+from herdr_kit.cli.orq_progress import PROGRESS_COMMANDS, stderr_progress
 from herdr_kit.cli.orq_propose import add_propose_parser, run_propose
 from herdr_kit.cli.orq_report import add_report_parser, run_report
 from herdr_kit.cli.orq_traces import add_traces_parser, run_traces
@@ -469,7 +470,11 @@ def main(argv: list[str] | None = None, deps: OrqDependencies | None = None) -> 
     holders = deps.holders(FilesystemRunStore(parent).run_dir)
     claims = _Claims(holders)
     holding = args.command in HOLDING_COMMANDS
-    store = FilesystemRunStore(parent, on_create=claims.claim if holding else None)
+    store = FilesystemRunStore(
+        parent,
+        on_create=claims.claim if holding else None,
+        on_event=stderr_progress() if args.command in PROGRESS_COMMANDS else None,
+    )
     try:
         return _execute(_Command(args, parent, store, deps, holders), claims)
     finally:
