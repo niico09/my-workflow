@@ -18,6 +18,9 @@
 * ``failures [--harness ID] [--json]``: read-only planning failures, failed first
   reviews, capped tasks and failed verifications of every run, grouped by the harness
   id of its agent calls (see :mod:`herdr_kit.cli.orq_failures`).
+* ``gate --baseline ID --candidate ID [--min-runs N] [--json]``: read-only; compares two
+  harness ids' failure rates and exits 0 only when the candidate improves one and
+  regresses none (see :mod:`herdr_kit.cli.orq_gate`).
 * ``resume <run-id>``: continue a run from its phase (re-plan, dispatch and wait,
   verify). On a run that failed because tasks were capped or failed, it re-checks those
   flows once (after a human decided on them) and goes on when one moved.
@@ -86,6 +89,7 @@ from herdr_kit.cli.exit_codes import (
 )
 from herdr_kit.cli.orq_evals import add_eval_parser, add_label_parser, run_eval, run_label
 from herdr_kit.cli.orq_failures import add_failures_parser, run_failures
+from herdr_kit.cli.orq_gate import add_gate_parser, run_gate
 from herdr_kit.cli.orq_report import add_report_parser, run_report
 from herdr_kit.cli.orq_traces import add_traces_parser, run_traces
 from herdr_kit.flow.domain.config import DEFAULT_MAX_PARALLEL
@@ -331,6 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_report_parser(commands)
     add_failures_parser(commands)
+    add_gate_parser(commands)
     add_traces_parser(commands)
     add_label_parser(commands)
     add_eval_parser(commands)
@@ -793,6 +798,7 @@ _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "down": _down,
     "report": _report,
     "failures": lambda command: run_failures(command.store, command.args),
+    "gate": lambda command: run_gate(command.store, command.args),
     "traces": lambda command: run_traces(command.args),
     "label-reviews": lambda command: run_label(command.args),
     "eval-reviews": lambda command: run_eval(command.args),

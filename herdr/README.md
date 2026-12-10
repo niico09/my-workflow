@@ -355,6 +355,19 @@ integrates the PRs locally and verifies them end to end.
   journal cannot tell is left out: why a review failed (herdr-flow keeps the findings in
   its inbox), and the first review of tasks on journals written before `task_round`
   (they are not in that denominator). An unreadable journal is listed by run id only.
+- `herdr-orq gate --baseline ID --candidate ID [--min-runs N] [--parent DIR] [--json]`
+  decides from past runs whether a candidate harness may replace the baseline. It mines
+  the same rates as `failures` for both ids and compares each one (lower is better): a
+  rate is `improved`, `regressed`, `unchanged`, or `not_comparable` when either side
+  counted nothing (`n/d`), which never decides. Verdict and exit code: `insufficient`
+  (15) when either id has fewer than `--min-runs` runs (default 3), else `reject` (14)
+  when any rate regressed, `no_improvement` (14) when none improved, and `promote` (0)
+  when at least one improved and none regressed. Run the candidate first with
+  `--harness DIR` (or `HERDR_HARNESS`) so its runs carry its id. Read-only: it never
+  switches harness or writes anything, so promoting stays a human merge. Both ids must
+  differ; an unreadable journal is listed by run id only. Like `failures`, a run whose
+  agent calls name both ids counts for both, and `unknown` (pre-harness journals) is a
+  valid id.
 - `herdr-orq down <run-id> [--cancel] [--dry-run] [--wait SECONDS]` stops a whole
   orchestration, as `herdr-flow down` stops one flow. `run`, `resume` and `verify`
   record themselves in `runs/<id>/orq.pid` (pid + process start time, so a reused pid

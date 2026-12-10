@@ -33,3 +33,7 @@ EXIT_VERIFY_FAILED = 13
 """``herdr-orq``: verification failed (merge conflict, QA stack or E2E); see report.md."""
 EXIT_INTERRUPTED = 130
 """``herdr-orq``: interrupted (Ctrl-C); the run is persisted and resumable."""
+EXIT_NOT_PROMOTED = 14
+"""``herdr-orq gate``: the candidate harness regressed a failure rate or improved none."""
+EXIT_INSUFFICIENT = 15
+"""``herdr-orq gate``: a harness has fewer runs than ``--min-runs``; nothing was decided."""

@@ -3,69 +3,27 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-import pytest
-from support.orchestration_fakes import (
-    FakeFlowGateway,
-    FakeNotifier,
-    FakeRunHolders,
-    ManualClock,
-    ScriptedRunners,
-    TickingClock,
-)
+from support.run_journals import SECRET, call, read_only_deps, write_run
 
-from herdr_kit.adapters.flow_config_file import load_optional_flow_config
 from herdr_kit.adapters.fs_run_store import FilesystemRunStore
 from herdr_kit.cli.exit_codes import EXIT_OK
-from herdr_kit.cli.orq import OrqDependencies, main
-from herdr_kit.orchestration.domain.journal import JournalEntry
-from herdr_kit.orchestration.domain.run import RunId, RunState
+from herdr_kit.cli.orq import main
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-T0 = datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC)
+    import pytest
+
+    from herdr_kit.orchestration.domain.run import RunId
+
 H1 = "builtin@1.0.0+aaaa1111"
 H2 = "variant@2.0.0+bbbb2222"
-SECRET = "ANTHROPIC_API_KEY=sk-abcdefghijklmnopqrstuvwx"  # noqa: S105 (a fake secret)
-
-
-def deps() -> OrqDependencies:
-    """Nothing here is used by ``failures``: it only reads the run journals."""
-    return OrqDependencies(
-        runners=lambda _args: ScriptedRunners(),
-        notifier=FakeNotifier(),
-        clock=TickingClock(),
-        load_config=load_optional_flow_config,
-        flows=FakeFlowGateway,
-        ticker=ManualClock(),
-        environ={},
-        interactive=lambda: False,
-        ask=lambda _question: "",
-        verification=lambda _args: pytest.fail("failures must not verify anything"),
-        holders=lambda _run_dir: FakeRunHolders(),
-    )
 
 
 def failures(parent: Path, *argv: str) -> int:
-    return main(["failures", *argv, "--parent", str(parent)], deps())
-
-
-def write_run(parent: Path, slug: str, start: int, *events: tuple[str, dict[str, str]]) -> RunId:
-    store = FilesystemRunStore(parent)
-    created = T0 + timedelta(minutes=start)
-    run_id = RunId.new(created, slug)
-    store.create(RunState.start(run_id, str(parent), f"{slug} {SECRET}", None, created))
-    for offset, (kind, detail) in enumerate(events):
-        at = (created + timedelta(seconds=offset)).isoformat()
-        store.append_event(run_id, JournalEntry(at, kind, detail))
-    return run_id
-
-
-def call(harness: str) -> tuple[str, dict[str, str]]:
-    return "agent_call", {"role": "planner", "backend": "claude", "harness": harness}
+    return main(["failures", *argv, "--parent", str(parent)], read_only_deps())
 
 
 def write_runs(parent: Path) -> tuple[RunId, RunId, RunId]:
