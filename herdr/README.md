@@ -111,9 +111,9 @@ runs against both) and adds:
   (`***`). A later cap overwrites the file with the latest state; the cap notification names
   its path.
 - Every flow keeps `<state>/<key>/events.jsonl`: one line per event with a time, an actor
-  (`owner`, `flow` or a gate role), an action (`arm`, `post`, `verdict`, `gate`, `review`,
-  `round`, `cap`, `delivery`, `accept-delivery`, `reset`), a result and, when it applies, the
-  round. Timed stages (each gate prompt, the review cycle, each round sent) also carry
+  (`owner`, `flow` or a gate role), an action (`arm`, `post`, `verdict`, `gate`, `tests`,
+  `worktree`, `review`, `round`, `cap`, `delivery`, `accept-delivery`, `reset`), a result and,
+  when it applies, the round. Timed stages (each gate prompt, the review cycle, each round sent) also carry
   `duration_ms`, and `input_tokens`/`output_tokens` when the agent reports them (herdr does
   not report them for gates today).
   The vocabulary is closed and there is no field for a prompt, a diff, a finding or a secret
@@ -122,6 +122,21 @@ runs against both) and adds:
   caps, deliveries asked, blocked and accepted, owner actions), latency per stage, tokens
   when known, and outcome rates (reviews passed, first review passed, flows capped, mean
   rounds, deliveries); without `--flows` the report is unchanged.
+- A gate cannot pass "in a vacuum". In `gate_profiles` (flow.json), `"tests": "required"` on
+  a gate (normally `qa`) makes every `herdr-flow verdict <key> <role> <diff> --pass` need
+  `--tests-output FILE` (`-` for stdin): the output of the suite run on that diff. herdr-flow
+  reads the runner's summary (pytest, Jest, Vitest) and turns the `pass` into a `fail`, with a
+  finding for the developer, when the suite executed 0 tests, executed fewer than the base,
+  or left no readable output. Skipped tests do not count as executed. A change that only
+  touches docs, config or assets is waived. The count of the base is
+  `<state>/<key>/test_baseline`: set it from a run on main or on the merge-base with
+  `herdr-flow tests-baseline <key> --tests-output FILE`, and it only ever rises after that
+  (every accepted `pass` raises it to its count); `reset` and `down` forget it. Without a
+  recorded base only "more than 0" is demanded. `"tests": "warn"` on another gate (normally
+  `review`) adds a minor finding, never a failure, when the change touches code and no test.
+  Without the key nothing changes. Both write a `tests` event (`ok`, `waived`, `fail` or,
+  for the warning, `issue`), and closing a delivery writes a `worktree` event (`ok` when
+  `git status --porcelain` is clean).
 - `herdr-orq traces [--flow KEY] [--exporter otlp|console] [--endpoint URL]` rebuilds one
   trace per flow from `events.jsonl` (a root `herdr.flow` span and one span per event, with
   OpenInference and OpenTelemetry GenAI attributes) and exports it. It needs the optional
