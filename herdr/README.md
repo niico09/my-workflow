@@ -150,6 +150,10 @@ runs against both) and adds:
   ```
 
   Only flows that ran after this change have an `events.jsonl` with durations.
+- `herdr-orq eval-traces` runs deterministic checks over each flow's `events.jsonl` (tests
+  before ready, clean worktree on close, no permission escalation, command and token budget),
+  against public synthetic cases and your own local ones, and exits `14` on a failure. See
+  [evals/README.md](evals/README.md#trace-evals-herdr-orq-eval-traces).
 - `herdr-orq label-reviews` and `herdr-orq eval-reviews` label review cases and score the
   gates against them, optionally with an OpenCode judge. See [evals/README.md](evals/README.md).
   `herdr-orq report --with-reverts [--reverts-repo OWNER/REPO]` adds the revert rate: of the
@@ -283,6 +287,13 @@ integrates the PRs locally and verifies them end to end.
   herdr-flow is the one installed next to herdr-orq (else on `PATH`). Dispatching
   needs `HERDR_WORKSPACE_ID` (run it from a herdr pane): each flow's worktree opens as
   a tab of that workspace.
+  A new flow worktree (`herdr-flow arm <repo>@<branch>`, which herdr-orq dispatches)
+  starts from its base branch fetched right then: `git fetch origin <base>`, then the
+  branch is created from `origin/<base>`, where `<base>` is `arm --base`, else the
+  repo's `base_branch` in flow.json, else origin HEAD. The main checkout is never
+  pulled or touched. A failed fetch stops `arm` before any worktree is created; a repo
+  without an `origin` remote starts from its local base. Reopening an existing
+  worktree fetches nothing and leaves its branch as it is.
 - Once every task has an open PR, `run` goes on to verify (`integrating -> verifying
   -> done|failed`):
   - **integration**: for every development repo of the parent, a worktree at

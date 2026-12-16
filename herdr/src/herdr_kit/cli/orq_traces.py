@@ -50,7 +50,7 @@ def add_traces_parser(commands: SubParsers) -> None:
     traces.set_defaults(parent=".")
 
 
-def _state_root(args: argparse.Namespace, environ: Mapping[str, str]) -> Path:
+def state_root(args: argparse.Namespace, environ: Mapping[str, str]) -> Path:
     if args.flow_state_dir:
         return Path(args.flow_state_dir)
     base = environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
@@ -63,7 +63,7 @@ def run_traces(
     environ: Mapping[str, str] | None = None,
     exporter: SpanExporter | None = None,
 ) -> int:
-    logs = read_flow_events(_state_root(args, os.environ if environ is None else environ))
+    logs = read_flow_events(state_root(args, os.environ if environ is None else environ))
     if args.flow is not None:
         logs = {key: events for key, events in logs.items() if key == args.flow}
     traces = traces_of(logs)

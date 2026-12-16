@@ -1742,13 +1742,44 @@ def find_worktree(base_path: str, branch: str) -> Worktree | None:
     return matches[0] if matches else None
 
 
-def open_or_create_worktree(target: dict, existing: Worktree | None, trust: bool) -> tuple[str, str, str]:
+FETCH_TIMEOUT_S = 120
+
+
+def fresh_start_point(checkout: str, base: str) -> str:
+    """The ref a new flow branch starts from: ``origin/<base>`` fetched right now.
+
+    Every new task starts from what is upstream, not from whatever the main checkout
+    last pulled. The main checkout's working tree is never touched (fetch, not pull).
+    A repo without an origin remote starts from its local ``base``.
+    """
+    if base.startswith("-") or subprocess.run(
+            ["git", "-C", checkout, "check-ref-format", "--branch", base],
+            capture_output=True, text=True).returncode != 0:
+        raise FlowError(f"{checkout}: not a base branch name: {base!r}")
+    if not git_out(checkout, "remote", "get-url", "origin"):
+        return base
+    refspec = f"+refs/heads/{base}:refs/remotes/origin/{base}"
+    try:
+        proc = subprocess.run(["git", "-C", checkout, "fetch", "--quiet", "origin", refspec],
+                              capture_output=True, text=True, timeout=FETCH_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise FlowError(f"{checkout}: git fetch origin {base} timed out; no worktree "
+                        "was created") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit {proc.returncode}"
+        raise FlowError(f"{checkout}: git fetch origin {base} failed ({detail}); no worktree "
+                        "was created")
+    return f"origin/{base}"
+
+
+def open_or_create_worktree(target: dict, existing: Worktree | None, trust: bool,
+                            start: str | None = None) -> tuple[str, str, str]:
     """Give this flow its own worktree and return (workspace_id, cwd, root_pane_id)."""
     # Reopen by the branch the worktree actually has: a slugged flow key
     # ("fix-landing") would point at a different branch than git's "fix/landing".
     branch = (existing.branch if existing else None) or target["branch"]
     opened = HERDR.open_worktree(target["path"], branch, target["name"],
-                                 create=existing is None, trust=trust)
+                                 create=existing is None, trust=trust, base=start)
     return opened.workspace_id, opened.path, opened.root_pane_id
 
 
@@ -1775,8 +1806,13 @@ def caller_workspace(target: dict) -> str:
 
 def arm_branch_worktree(target: dict, kind: str, blocked: list[str], dry_run: bool,
                         trust: bool, state_dir: Path | None = None,
-                        base: str | None = None, task: str | None = None) -> int:
-    """One worktree per flow: parallel arms never share a working tree."""
+                        base: str | None = None, task: str | None = None,
+                        base_branch: str | None = None) -> int:
+    """One worktree per flow: parallel arms never share a working tree.
+
+    A new worktree starts from its base fetched right now (:func:`fresh_start_point`):
+    ``base`` (the PR base given to arm), else the repo's ``base_branch``, else origin HEAD.
+    """
     base_path = target.get("path")
     if not base_path:
         raise FlowError(
@@ -1799,7 +1835,13 @@ def arm_branch_worktree(target: dict, kind: str, blocked: list[str], dry_run: bo
         print(json.dumps(plan, indent=1, ensure_ascii=False))
         return EXIT_OK
 
-    workspace_id, cwd, root_pane = open_or_create_worktree(target, existing, trust)
+    # Only a new worktree is synced with its base: an existing one keeps its branch as is,
+    # so a flow in progress never meets a merge conflict it did not ask for.
+    start = None
+    if existing is None:
+        start = fresh_start_point(
+            base_path, base or base_branch or default_base(base_path))
+    workspace_id, cwd, root_pane = open_or_create_worktree(target, existing, trust, start)
     print(f"{target['name']}: worktree {cwd}")
 
     # herdr can only open a worktree as its own workspace. The tab is where it
@@ -1885,7 +1927,8 @@ def cmd_arm(args: argparse.Namespace) -> int:
     # A branch key is a flow of its own: it gets its own worktree, never a shared one.
     if target.get("branch"):
         return arm_branch_worktree(target, kind, blocked, args.dry_run, args.trust_repository,
-                                   state_dir=args.state_dir, base=args.base, task=task)
+                                   state_dir=args.state_dir, base=args.base, task=task,
+                                   base_branch=repo_entry(config, target).get("base_branch"))
 
     workspace_id = resolve_workspace(target["workspace"])
 
