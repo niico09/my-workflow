@@ -115,10 +115,19 @@ class WorkspaceControl(Protocol):
         """Worktrees of the repository at ``cwd``. Raises :class:`HerdrError`."""
         ...
 
-    def open_worktree(
-        self, cwd: str, branch: str, label: str, *, create: bool, trust: bool
+    def open_worktree(  # noqa: PLR0913 - mirrors the herdr CLI options one to one
+        self,
+        cwd: str,
+        branch: str,
+        label: str,
+        *,
+        create: bool,
+        trust: bool,
+        base: str | None = None,
     ) -> OpenedWorktree:
-        """Open (or ``create``) the worktree for ``branch``. Raises :class:`HerdrError`."""
+        """Open (or ``create``) the worktree for ``branch``. Raises :class:`HerdrError`.
+
+        ``base`` is the ref a created branch starts from; without it herdr picks one."""
         ...
 
 

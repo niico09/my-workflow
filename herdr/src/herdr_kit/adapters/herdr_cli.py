@@ -182,11 +182,20 @@ class HerdrCli:
             ],
         )
 
-    def open_worktree(
-        self, cwd: str, branch: str, label: str, *, create: bool, trust: bool
+    def open_worktree(  # noqa: PLR0913 - mirrors the herdr CLI options one to one
+        self,
+        cwd: str,
+        branch: str,
+        label: str,
+        *,
+        create: bool,
+        trust: bool,
+        base: str | None = None,
     ) -> OpenedWorktree:
         command = "create" if create else "open"
         args = ["worktree", command, "--cwd", cwd, "--branch", branch, "--label", label]
+        if base:
+            args.extend(["--base", base])
         args.append("--no-focus")
         if trust:
             args.append("--trust-repository")
