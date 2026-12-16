@@ -7,6 +7,7 @@ Layout under the state root (default ``$XDG_STATE_HOME/herdr/flow``)::
     <key>/inbox/*.md       pending findings
     <key>/archive/         drained, reset and issue-routed findings
     <key>/verdicts/<role>.<diff_hash>   "pass" | "fail"
+    <key>/test_baseline    tests the base runs ("N\\n"); absent until a gate proves one
     <key>/processed_hash   last diff the review cycle finished with
     <key>/cwd, branch, base_branch, pr_url, awaiting_pr, contract_sent, issues
     <key>/delivery_issue   why the discovered PR is not accepted yet (absent when it is)
@@ -53,6 +54,7 @@ class FilesystemFlowState:
         self.lock_file = self.root / "lock"
         self.cwd_file = self.root / "cwd"
         self.verdict_dir = self.root / "verdicts"
+        self.test_baseline_file = self.root / "test_baseline"
         self.cycle_lock_file = self.root / "cycle.lock"
         self.watch_log = self.root / "watch.log"
         self.processed_file = self.root / "processed_hash"
@@ -152,6 +154,26 @@ class FilesystemFlowState:
     def verdict(self, role: str, diff_hash: str) -> str | None:
         path = self.verdict_dir / f"{role}.{diff_hash}"
         return path.read_text(encoding="utf-8").strip() if path.exists() else None
+
+    # -- test evidence ------------------------------------------------------ #
+
+    def test_baseline(self) -> int | None:
+        """How many tests the base runs, ``None`` when no gate has proven it yet."""
+        text = _read_stripped(self.test_baseline_file)
+        return int(text) if text is not None and text.isdecimal() else None
+
+    def save_test_baseline(self, count: int) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.test_baseline_file.write_text(f"{count}\n", encoding="utf-8")
+
+    def raise_test_baseline(self, count: int) -> None:
+        """Keep the largest count seen: a later run may add tests, never lose them quietly."""
+        current = self.test_baseline()
+        if current is None or count > current:
+            self.save_test_baseline(count)
+
+    def clear_test_baseline(self) -> None:
+        self.test_baseline_file.unlink(missing_ok=True)
 
     # -- delivery ----------------------------------------------------------- #
 

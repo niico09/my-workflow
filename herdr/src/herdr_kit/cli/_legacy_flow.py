@@ -104,6 +104,14 @@ from herdr_kit.flow.domain.delivery import (
 from herdr_kit.flow.domain.errors import AgentSuffixInUseError, AlreadyArmedError, FlowError
 from herdr_kit.flow.domain.flow_key import MAX_AGENT_NAME, FlowKey, resolve_agents, slugify  # noqa: F401
 from herdr_kit.flow.domain.impossible import CapReport, render_impossible
+from herdr_kit.flow.domain.tests_gate import (
+    MAX_OUTPUT_CHARS,
+    Change,
+    classify,
+    executed_count,
+    judge_tests,
+    untested_warning,
+)
 from herdr_kit.harness.domain.harness import HarnessError
 
 # MAX_AGENT_NAME and slugify stay importable from here for callers of the legacy surface.
@@ -218,10 +226,37 @@ def build_brief(repo: dict, role: str, round_number: int, profile: dict | None =
     if skills:
         skills_block = _harness().render(
             "flow.gate_skills", skills="\n".join(f"  - {path}" for path in skills)) + "\n\n"
-    return _harness().render(
+    brief = _harness().render(
         "flow.gate_brief", repo=repo["name"], role=role, round=str(round_number),
         tag=diff_hash or "-", focus=str(profile.get("focus", role)), skills_block=skills_block,
         where=cwd or repo.get("path") or ".")
+    if profile.get("tests") == "required":
+        brief = _with_test_evidence(brief, diff_hash or "-")
+    return brief
+
+
+_VERDICT_STEP = "Al final, SIEMPRE, publicá tu veredicto"
+
+
+def _with_test_evidence(brief: str, tag: str) -> str:
+    """Tell a gate whose profile says ``"tests": "required"`` to keep its test run's output.
+
+    The lines go right before the verdict step of the rendered ``flow.gate_brief``, so the
+    harness keeps owning the brief's text; a brief without that step gets them at the end.
+    """
+    out = f"/tmp/herdr-tests-{tag}.txt"  # noqa: S108 (the gate's own scratch file)
+    block = "\n".join([
+        "Tests: corré la suite completa del repo (pytest, jest, vitest...) y guardá su salida:",
+        f"    <comando de tests> > {out} 2>&1",
+        f"Un --pass necesita esa salida: --tests-output {out}. Con 0 tests ejecutados, o menos",
+        "que la base, el pass se convierte en fail (solo se exceptúan los diffs de docs o config).",
+        "",
+        "",
+    ])
+    at = brief.find(_VERDICT_STEP)
+    if at < 0:
+        return brief.rstrip("\n") + "\n\n" + block.rstrip("\n")
+    return brief[:at] + block + brief[at:]
 
 
 # --------------------------------------------------------------------------- #
@@ -352,6 +387,7 @@ def reset_state(state: RepoState) -> tuple[int, Path | None]:
     state.set_reviewed_round(-1)
     state.clear_delivery_issue()
     state.delivery_accepted_file.unlink(missing_ok=True)
+    state.clear_test_baseline()
     return len(files), moved
 
 
@@ -620,6 +656,86 @@ def cmd_review(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def candidate_paths(cwd: str) -> list[str] | None:
+    """Paths the uncommitted candidate touches (tracked changes and untracked, not ignored)."""
+    names: list[str] = []
+    for args in (["diff", "--name-only", "--no-renames", "-z", "HEAD"],
+                 ["ls-files", "--others", "--exclude-standard", "-z"]):
+        proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+        if proc.returncode != 0 and args[0] != "diff":  # `diff HEAD` fails before a first commit
+            return None
+        names += [name for name in proc.stdout.split("\0") if name]
+    return sorted(set(names))
+
+
+def change_of(state: RepoState, repo: dict, diff_hash: str) -> Change | None:
+    """What the candidate touches, or ``None`` when it is not the diff the verdict names."""
+    try:
+        cwd = flow_cwd(state, repo)
+        if candidate_hash(cwd) != diff_hash:
+            return None
+    except FlowError:
+        return None
+    paths = candidate_paths(cwd)
+    return None if paths is None else classify(paths)
+
+
+def read_tests_output(source: str | None) -> str | None:
+    """The tail of a test runner's output: a file, or ``-`` for stdin."""
+    if source is None:
+        return None
+    if source == "-":
+        return sys.stdin.read()[-MAX_OUTPUT_CHARS:]
+    try:
+        with Path(source).open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - MAX_OUTPUT_CHARS))
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def require_tests(args: argparse.Namespace, state: RepoState, repo: dict) -> str:
+    """Back a ``pass`` with a test run (profile ``"tests": "required"``); returns the verdict."""
+    change = change_of(state, repo, args.diff_hash) or Change(code=True, tests=False)
+    output = read_tests_output(args.tests_output)
+    executed = executed_count(output) if output is not None else None
+    outcome = judge_tests(change, executed, state.test_baseline())
+    state.record_event(args.role, "tests", outcome.result, state.round())
+    if outcome.ok:
+        if executed:
+            state.raise_test_baseline(executed)
+        print(f"{args.repo}: tests: {outcome.reason}")
+        return "pass"
+    state.ensure()
+    path = state.inbox / f"{args.role}-tests-{args.diff_hash}.md"
+    path.write_text(
+        f"<!-- herdr-flow role={args.role} diff={args.diff_hash} -->\n"
+        f"blocker: el gate {args.role} no puede aprobar este diff sin tests: {outcome.reason}. "
+        "Corré la suite completa y, si hace falta, agregá o restaurá tests.\n",
+        encoding="utf-8",
+    )
+    print(f"{args.repo}: {args.role} pass -> fail: {outcome.reason}", file=sys.stderr)
+    return "fail"
+
+
+def warn_untested(args: argparse.Namespace, state: RepoState, repo: dict) -> None:
+    """Profile ``"tests": "warn"``: code without tests is a minor finding, never a failure."""
+    change = change_of(state, repo, args.diff_hash)
+    message = untested_warning(change) if change is not None else None
+    if message is None:
+        return
+    state.ensure()
+    # Named so that it does not mask the "marked fail without findings" fallback of the cycle.
+    path = state.inbox / f"warn-untested-{args.diff_hash}.md"
+    path.write_text(
+        f"<!-- herdr-flow role={args.role} diff={args.diff_hash} -->\nminor: {message}\n",
+        encoding="utf-8",
+    )
+    state.record_event(args.role, "tests", "issue", state.round())
+    print(f"{args.repo}: {message}", file=sys.stderr)
+
+
 def cmd_verdict(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     repo = resolve_flow(config, args.repo, args.state_dir)
@@ -630,9 +746,29 @@ def cmd_verdict(args: argparse.Namespace) -> int:
     state = RepoState(args.state_dir, args.repo)
     state.verdict_dir.mkdir(parents=True, exist_ok=True)
     verdict = "pass" if args.passed else "fail"
+    mode = (gate_profiles(config).get(args.role) or {}).get("tests")
+    if mode == "required" and args.passed:
+        verdict = require_tests(args, state, repo)
+    elif mode == "warn":
+        warn_untested(args, state, repo)
     (state.verdict_dir / f"{args.role}.{args.diff_hash}").write_text(verdict + "\n", encoding="utf-8")
     state.record_event(args.role, "verdict", verdict, state.round())
     print(f"{args.repo}: {args.role} -> {verdict} @ {args.diff_hash}")
+    return EXIT_OK
+
+
+def cmd_tests_baseline(args: argparse.Namespace) -> int:
+    """Record how many tests the base (main, or the merge-base) runs, from a runner's output."""
+    config = load_config(args.config)
+    resolve_flow(config, args.repo, args.state_dir)
+    output = read_tests_output(args.tests_output)
+    count = executed_count(output) if output is not None else None
+    if not count:
+        print(f"herdr-flow: {args.repo}: no encuentro cuántos tests ejecutó esa salida "
+              "(o ejecutó 0); la base no se guardó", file=sys.stderr)
+        return EXIT_USAGE
+    RepoState(args.state_dir, args.repo).save_test_baseline(count)
+    print(f"{args.repo}: base de tests = {count}")
     return EXIT_OK
 
 
@@ -962,6 +1098,15 @@ def delivery_issue_for(config: dict, repo: dict, state: RepoState, pr: dict) -> 
                           state.accepted_delivery())
 
 
+def record_worktree(state: RepoState, repo: dict) -> None:
+    """On close, journal whether ``git status --porcelain`` is clean (unknown records nothing)."""
+    proc = subprocess.run(["git", "-C", flow_dir(state, repo), "status", "--porcelain"],
+                          capture_output=True, text=True)
+    if proc.returncode == 0:
+        state.record_event("flow", "worktree", "fail" if proc.stdout.strip() else "ok",
+                           state.round())
+
+
 def check_awaited_delivery(config: dict, repo: dict, state: RepoState, log) -> None:
     """The flow asked for a delivery: accept the PR only if it is OPEN and carries the key."""
     sync_flow_branch(state)
@@ -982,6 +1127,7 @@ def settle_delivery(config: dict, repo: dict, state: RepoState, pr: dict, log) -
         state.clear_delivery_issue()
         log(f"entrega: PR {pr.get('url')} estado={pr.get('state')}")
         state.record_event("flow", "delivery", "accepted", state.round())
+        record_worktree(state, repo)
         return
     state.awaiting_file.write_text("1\n")
     if state.save_delivery_issue(issue.message):
@@ -1948,7 +2094,17 @@ def build_parser() -> argparse.ArgumentParser:
     group = verdict.add_mutually_exclusive_group(required=True)
     group.add_argument("--pass", dest="passed", action="store_true")
     group.add_argument("--fail", dest="passed", action="store_false")
+    verdict.add_argument("--tests-output", metavar="FILE",
+                         help="a test runner's output ('-' for stdin); a --pass of a gate "
+                              "whose profile says tests=required needs it")
     verdict.set_defaults(func=cmd_verdict)
+
+    baseline = sub.add_parser("tests-baseline",
+                              help="record how many tests the base runs (from a runner's output)")
+    baseline.add_argument("repo")
+    baseline.add_argument("--tests-output", metavar="FILE", required=True,
+                          help="the output of the suite run on the base ('-' for stdin)")
+    baseline.set_defaults(func=cmd_tests_baseline)
 
     gate = sub.add_parser("gate", help="pre-commit: 0 only if every gate passed this exact diff")
     gate.add_argument("repo")

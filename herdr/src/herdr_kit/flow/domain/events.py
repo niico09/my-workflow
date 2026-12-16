@@ -28,6 +28,8 @@ ACTIONS = frozenset(
         "verdict",
         "review",
         "gate",
+        "tests",
+        "worktree",
         "round",
         "cap",
         "delivery",
@@ -36,7 +38,19 @@ ACTIONS = frozenset(
     }
 )
 RESULTS = frozenset(
-    {"ok", "pass", "fail", "blocked", "sent", "error", "capped", "asked", "issue", "accepted"}
+    {
+        "ok",
+        "pass",
+        "fail",
+        "blocked",
+        "sent",
+        "error",
+        "capped",
+        "asked",
+        "issue",
+        "accepted",
+        "waived",
+    }
 )
 OTHER_ACTOR = "other"
 _ACTOR = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
