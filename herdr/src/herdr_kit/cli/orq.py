@@ -94,6 +94,7 @@ from herdr_kit.cli.orq_gate import add_gate_parser, run_gate
 from herdr_kit.cli.orq_progress import PROGRESS_COMMANDS, stderr_progress
 from herdr_kit.cli.orq_propose import add_propose_parser, run_propose
 from herdr_kit.cli.orq_report import add_report_parser, run_report
+from herdr_kit.cli.orq_trace_evals import add_eval_traces_parser, run_eval_traces
 from herdr_kit.cli.orq_traces import add_traces_parser, run_traces
 from herdr_kit.flow.domain.config import DEFAULT_MAX_PARALLEL
 from herdr_kit.flow.domain.errors import FlowError
@@ -344,6 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_traces_parser(commands)
     add_label_parser(commands)
     add_eval_parser(commands)
+    add_eval_traces_parser(commands)
 
     listing = commands.add_parser("list", help="list the parent's runs, oldest first")
     _parent_option(listing)
@@ -836,6 +838,7 @@ _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "traces": lambda command: run_traces(command.args),
     "label-reviews": lambda command: run_label(command.args),
     "eval-reviews": lambda command: run_eval(command.args),
+    "eval-traces": lambda command: run_eval_traces(command.args),
     "plan": _plan,
     "run": _run,
     "resume": _resume,

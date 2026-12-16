@@ -31,6 +31,8 @@ EXIT_ALREADY_ARMED = 12
 """``herdr-flow arm``: the flow's agents are alive; nothing was applied."""
 EXIT_VERIFY_FAILED = 13
 """``herdr-orq``: verification failed (merge conflict, QA stack or E2E); see report.md."""
+EXIT_CHECK_FAILED = 14
+"""``herdr-orq eval-traces``: a trace check failed, or a case did not give what it expects."""
 EXIT_INTERRUPTED = 130
 """``herdr-orq``: interrupted (Ctrl-C); the run is persisted and resumable."""
 EXIT_NOT_PROMOTED = 14

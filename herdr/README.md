@@ -150,6 +150,10 @@ runs against both) and adds:
   ```
 
   Only flows that ran after this change have an `events.jsonl` with durations.
+- `herdr-orq eval-traces` runs deterministic checks over each flow's `events.jsonl` (tests
+  before ready, clean worktree on close, no permission escalation, command and token budget),
+  against public synthetic cases and your own local ones, and exits `14` on a failure. See
+  [evals/README.md](evals/README.md#trace-evals-herdr-orq-eval-traces).
 - `herdr-orq label-reviews` and `herdr-orq eval-reviews` label review cases and score the
   gates against them, optionally with an OpenCode judge. See [evals/README.md](evals/README.md).
   `herdr-orq report --with-reverts [--reverts-repo OWNER/REPO]` adds the revert rate: of the
