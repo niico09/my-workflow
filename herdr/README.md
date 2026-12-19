@@ -63,6 +63,11 @@ runs against both) and adds:
   (`<state>/<key>/task.md`). The watcher's first message to the developer is the flow
   contract followed by the task, sent once; without `--task-file` the message is the
   legacy contract. Re-arming replaces (or clears) the stored task.
+- The built-in harness ships the optional `flow.invariants` template as a brief to use
+  in `--task-file` when changing critical stateful logic or invariants: an explicit
+  valid/illegal state-transition table, a minimal Hypothesis `@given` property test
+  over arbitrary event sequences, and reminders to assert observable behavior and
+  illegal-transition rejection.
 - `herdr-flow wait <key> --until pr|approved|capped [--timeout S] [--poll S] [--json]`:
   blocks until the flow has a PR (`pr_url` known, no delivery pending), is approved
   (every gate passed the processed diff, inbox empty) or is capped (the final round was
@@ -137,6 +142,20 @@ runs against both) and adds:
   Without the key nothing changes. Both write a `tests` event (`ok`, `waived`, `fail` or,
   for the warning, `issue`), and closing a delivery writes a `worktree` event (`ok` when
   `git status --porcelain` is clean).
+- Optional `pre_review_checks` on a repo entry in `flow.json`: deterministic commands
+  (`name`, `cmd`, optional `timeout_s`, `mode: required|warn`, `kind: generic|tests`)
+  that run before `herdr-flow review` and the watcher cycle prompt any LLM gate. A
+  required failure writes `precheck-<diff>.md` to the flow inbox and bounces straight
+  back to the developer without waking reviewers; a `warn` failure only adds a minor
+  finding. Run them manually with `herdr-flow precheck <repo> [--cwd DIR] [--dry-run]`
+  (exit `4` on blocking failures). Without the key nothing changes.
+- Optional `verify` on a repo entry runs a real UI/API verification command with the prechecks
+  (`cmd`, `feature_map`, `artifacts_dir`, `timeout_s`, `mode`). Start with
+  [the feature-map template](docs/templates/feature-map.md) and
+  [the verify CLI guide](docs/templates/verify-cli.md). herdr-flow collects up to 50 sorted
+  artifact paths written during this run (older files are left alone and not listed), redacts secrets
+  (values of secret-named environment variables and of the repo's `.env`), stores a compact summary in the flow state, and appends a
+  `Verification` section with outcomes and local artifact paths to the PR delivery prompt.
 - `herdr-orq traces [--flow KEY] [--exporter otlp|console] [--endpoint URL]` rebuilds one
   trace per flow from `events.jsonl` (a root `herdr.flow` span and one span per event, with
   OpenInference and OpenTelemetry GenAI attributes) and exports it. It needs the optional
@@ -160,6 +179,14 @@ runs against both) and adds:
   newest 100 merged PRs (`gh pr list`, read-only; the only `gh` call the report makes and only
   with the flag), how many a PR titled `Revert "<title>"` names. It is a title heuristic, so
   it prints `n/d` when `gh` fails or nothing merged; the JSON carries counts, never titles.
+
+### Manual arm and merge policy
+
+- `herdr-flow arm` stays manual by design, and `herdr-flow` never auto-merges pull
+  requests: a human always reviews and merges.
+- Maturity criterion before adding any automatic triggers on top: flows consistently
+  finish in 0–1 correction rounds with green verification artifacts across consecutive
+  runs.
 
 ## herdr-init
 
@@ -387,6 +414,17 @@ integrates the PRs locally and verifies them end to end.
   journal cannot tell is left out: why a review failed (herdr-flow keeps the findings in
   its inbox), and the first review of tasks on journals written before `task_round`
   (they are not in that denominator). An unreadable journal is listed by run id only.
+- `herdr-orq drain-patterns [--flow KEY] [--flow-state-dir DIR] [--min N] [--json]` reads
+  archived findings under every `<state_dir>/<flow>/archive/*/` batch (rounds, `reset-*`,
+  late `issues`) and `archive/*.md`,
+  and never writes: repeated findings are grouped by deterministic category (redundant
+  comments, commented-out code, broad/swallowed exceptions, missing tests, typing issues,
+  architecture/import coupling, and a normalized fallback key) and only patterns seen at
+  least `--min` times (default 2) are printed, sorted by count then key. Each pattern
+  carries a concrete deterministic check to promote it into (a lint rule such as ruff
+  ERA001/BLE001 or a custom rule with a root-cause message, a pyright type check, an
+  import-linter contract, or a regression test) instead of growing AGENTS.md or skills;
+  text and samples are masked (`***`) like the other reports.
 - `herdr-orq gate --baseline ID --candidate ID [--min-runs N] [--parent DIR] [--json]`
   decides from past runs whether a candidate harness may replace the baseline. It mines
   the same rates as `failures` for both ids and compares each one (lower is better): a

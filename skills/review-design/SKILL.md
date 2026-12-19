@@ -16,3 +16,5 @@ Objetivo: SOLO lo no commiteado (staged + unstaged + archivos nuevos). No edites
 Solo hallazgos accionables, con archivo:línea y el cambio más chico que los resuelve.
 Severidad: **major** (complejidad o acoplamiento que va a costar) · **minor** (estilo o legibilidad).
 Veredicto `--pass` si no hay major.
+
+**Repeated findings**: when a finding repeats across rounds or PRs (including redundant comments or slop-prone patterns), propose promoting it into a deterministic lint rule, type check, or regression test instead of growing AGENTS.md or skills.

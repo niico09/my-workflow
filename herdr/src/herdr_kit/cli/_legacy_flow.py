@@ -62,16 +62,20 @@ Requires: herdr running, python3 (stdlib only).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
@@ -94,6 +98,14 @@ from herdr_kit.cli.exit_codes import (
 )
 from herdr_kit.cli.flow_wait import add_wait_parser
 from herdr_kit.flow.application.onboarding import ONBOARDING_TEMPLATES, DeveloperOnboarding
+from herdr_kit.flow.domain.checks_gate import (
+    CheckRunResult,
+    PrecheckOutcome,
+    PreReviewCheck,
+    evaluate_prechecks,
+    format_precheck_finding,
+    parse_pre_review_checks,
+)
 from herdr_kit.flow.domain.config import DEFAULT_TIMEOUT_MS, ROLE_RE, FlowConfig
 from herdr_kit.flow.domain.delivery import (
     DeliveryIssue,
@@ -112,10 +124,18 @@ from herdr_kit.flow.domain.tests_gate import (
     judge_tests,
     untested_warning,
 )
+from herdr_kit.flow.domain.verify_convention import (
+    VerificationSummary,
+    VerifyConfig,
+    format_verification_section,
+    parse_verify_config,
+    verify_as_precheck,
+)
 from herdr_kit.harness.domain.harness import HarnessError
 
 # MAX_AGENT_NAME and slugify stay importable from here for callers of the legacy surface.
 from herdr_kit.shared.ports.herdr import HerdrClient, HerdrError, Pane, Worktree
+from herdr_kit.verification.domain.secrets import SECRET_KEY_HINTS, env_values, redact
 
 if TYPE_CHECKING:
     from herdr_kit.harness.domain.harness import Harness
@@ -127,10 +147,21 @@ HERDR: HerdrClient = HerdrCli()
 
 
 FLOW_TEMPLATES = (
-    "flow.commit_msg_infer", "flow.commit_msg_key", "flow.delivery", "flow.developer_contract",
-    "flow.findings", "flow.findings_apply", "flow.findings_approved", "flow.gate_brief",
-    "flow.gate_skills", "flow.orchestrator_brief", "flow.pr_new", "flow.pr_open",
-    "flow.stacked_delivery", "flow.stacked_first_new", "flow.stacked_first_open",
+    "flow.commit_msg_infer",
+    "flow.commit_msg_key",
+    "flow.delivery",
+    "flow.developer_contract",
+    "flow.findings",
+    "flow.findings_apply",
+    "flow.findings_approved",
+    "flow.gate_brief",
+    "flow.gate_skills",
+    "flow.orchestrator_brief",
+    "flow.pr_new",
+    "flow.pr_open",
+    "flow.stacked_delivery",
+    "flow.stacked_first_new",
+    "flow.stacked_first_open",
     *ONBOARDING_TEMPLATES,
 )
 """Every harness template herdr-flow renders: checked once, when the harness loads."""
@@ -154,7 +185,6 @@ def __getattr__(name: str) -> str:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-
 # --------------------------------------------------------------------------- #
 # paths and config
 # --------------------------------------------------------------------------- #
@@ -175,8 +205,12 @@ def validate_agent_names(config: dict) -> None:
 
 def repo_config(config: dict, name: str) -> dict:
     settings = FlowConfig(config).repo_settings(name)
-    return {"name": settings.name, "worker": settings.worker,
-            "max_rounds": settings.max_rounds, "timeout_ms": settings.timeout_ms}
+    return {
+        "name": settings.name,
+        "worker": settings.worker,
+        "max_rounds": settings.max_rounds,
+        "timeout_ms": settings.timeout_ms,
+    }
 
 
 def repo_gates(config: dict, name: str) -> dict:
@@ -208,28 +242,48 @@ def _findings_prompt(repo: dict, round_number: int, files: list[Path], instructi
         for path in files
     )
     return _harness().render(
-        "flow.findings", repo=repo["name"], round=str(round_number),
-        max_rounds=str(repo["max_rounds"]), instruction=_harness().render(instruction),
-        findings=findings)
+        "flow.findings",
+        repo=repo["name"],
+        round=str(round_number),
+        max_rounds=str(repo["max_rounds"]),
+        instruction=_harness().render(instruction),
+        findings=findings,
+    )
 
 
 def developer_contract(key: str) -> str:
     return _harness().render("flow.developer_contract", flow_key=key)
 
 
-def build_brief(repo: dict, role: str, round_number: int, profile: dict | None = None,
-                cwd: str | None = None, diff_hash: str | None = None) -> str:
+def build_brief(
+    repo: dict,
+    role: str,
+    round_number: int,
+    profile: dict | None = None,
+    cwd: str | None = None,
+    diff_hash: str | None = None,
+) -> str:
     """The other half of the loop: tell a gate there is work, and teach it the only channel."""
     profile = profile or {}
     skills = profile.get("skills") or []
     skills_block = ""
     if skills:
-        skills_block = _harness().render(
-            "flow.gate_skills", skills="\n".join(f"  - {path}" for path in skills)) + "\n\n"
+        skills_block = (
+            _harness().render(
+                "flow.gate_skills", skills="\n".join(f"  - {path}" for path in skills)
+            )
+            + "\n\n"
+        )
     brief = _harness().render(
-        "flow.gate_brief", repo=repo["name"], role=role, round=str(round_number),
-        tag=diff_hash or "-", focus=str(profile.get("focus", role)), skills_block=skills_block,
-        where=cwd or repo.get("path") or ".")
+        "flow.gate_brief",
+        repo=repo["name"],
+        role=role,
+        round=str(round_number),
+        tag=diff_hash or "-",
+        focus=str(profile.get("focus", role)),
+        skills_block=skills_block,
+        where=cwd or repo.get("path") or ".",
+    )
     if profile.get("tests") == "required":
         brief = _with_test_evidence(brief, diff_hash or "-")
     return brief
@@ -245,14 +299,16 @@ def _with_test_evidence(brief: str, tag: str) -> str:
     harness keeps owning the brief's text; a brief without that step gets them at the end.
     """
     out = f"/tmp/herdr-tests-{tag}.txt"  # noqa: S108 (the gate's own scratch file)
-    block = "\n".join([
-        "Tests: corré la suite completa del repo (pytest, jest, vitest...) y guardá su salida:",
-        f"    <comando de tests> > {out} 2>&1",
-        f"Un --pass necesita esa salida: --tests-output {out}. Con 0 tests ejecutados, o menos",
-        "que la base, el pass se convierte en fail (solo se exceptúan los diffs de docs o config).",
-        "",
-        "",
-    ])
+    block = "\n".join(
+        [
+            "Tests: corré la suite completa del repo (pytest, jest, vitest...) y guardá su salida:",
+            f"    <comando de tests> > {out} 2>&1",
+            f"Un --pass necesita esa salida: --tests-output {out}. Con 0 tests ejecutados, o menos",
+            "que la base, el pass se convierte en fail (solo se exceptúan los diffs de docs o config).",
+            "",
+            "",
+        ]
+    )
     at = brief.find(_VERDICT_STEP)
     if at < 0:
         return brief.rstrip("\n") + "\n\n" + block.rstrip("\n")
@@ -272,6 +328,7 @@ def candidate_tree(cwd: str, index_dir: Path | None = None) -> tuple[str, str]:
     The watcher passes `index_dir` to keep a stat-cached index per checkout instead.
     """
     import tempfile
+
     with tempfile.TemporaryDirectory(prefix="herdr-flow-") as tmp:
         env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
         index = Path(tmp) / "index"
@@ -279,12 +336,21 @@ def candidate_tree(cwd: str, index_dir: Path | None = None) -> tuple[str, str]:
             index_dir.mkdir(parents=True, exist_ok=True)
             index = index_dir / (hashlib.sha1(cwd.encode()).hexdigest()[:12] + ".index")
         env["GIT_INDEX_FILE"] = str(index)
-        head = subprocess.run(["git", "-C", cwd, "rev-parse", "--verify", "-q", "HEAD^{tree}"],
-                              capture_output=True, text=True, env=env).stdout.strip()
-        steps = ([["read-tree", "HEAD"]] if head and not index.exists() else []) + [["add", "-A"], ["write-tree"]]
+        head = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--verify", "-q", "HEAD^{tree}"],
+            capture_output=True,
+            text=True,
+            env=env,
+        ).stdout.strip()
+        steps = ([["read-tree", "HEAD"]] if head and not index.exists() else []) + [
+            ["add", "-A"],
+            ["write-tree"],
+        ]
         out = ""
         for args in steps:
-            proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env)
+            proc = subprocess.run(
+                ["git", "-C", cwd, *args], capture_output=True, text=True, env=env
+            )
             if proc.returncode != 0:
                 raise FlowError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
             out = proc.stdout.strip()
@@ -328,9 +394,13 @@ def elapsed_ms(start: float) -> int:
     return max(0, round((time.monotonic() - start) * 1000))
 
 
-def prompt_gates(repo: dict, briefs: list[tuple[str, str]], parallel: bool,
-                 state: "RepoState | None" = None,
-                 round_number: int | None = None) -> list[tuple[str, str]]:
+def prompt_gates(
+    repo: dict,
+    briefs: list[tuple[str, str]],
+    parallel: bool,
+    state: "RepoState | None" = None,
+    round_number: int | None = None,
+) -> list[tuple[str, str]]:
     """Send each brief with --wait. Returns [(role, error)] for the gates that failed.
 
     With a ``state``, each gate's prompt is journaled as a timed ``gate`` event (ok/error).
@@ -341,8 +411,13 @@ def prompt_gates(repo: dict, briefs: list[tuple[str, str]], parallel: bool,
         start = time.monotonic()
         outcome = HERDR.prompt_agent(repo["gates"][role], brief, repo["timeout_ms"])
         if state is not None:
-            state.record_event(role, "gate", "ok" if outcome.ok else "error", round_number,
-                               duration_ms=elapsed_ms(start))
+            state.record_event(
+                role,
+                "gate",
+                "ok" if outcome.ok else "error",
+                round_number,
+                duration_ms=elapsed_ms(start),
+            )
         if not outcome.ok:
             errors.append((role, outcome.detail))
 
@@ -430,12 +505,18 @@ def _write_impossible(state: RepoState, repo: dict, round_number: int) -> Path:
     )
     task = state.task_file
     report = CapReport(
-        key=repo["name"], repo=repo.get("base") or repo["name"], round=round_number,
-        max_rounds=repo["max_rounds"], at=datetime.now(timezone.utc).astimezone().isoformat(),
-        diff_hash=processed, verdicts=verdicts,
+        key=repo["name"],
+        repo=repo.get("base") or repo["name"],
+        round=round_number,
+        max_rounds=repo["max_rounds"],
+        at=datetime.now(timezone.utc).astimezone().isoformat(),
+        diff_hash=processed,
+        verdicts=verdicts,
         pending=tuple(path.name for path in state.pending()),
-        task_path=str(task) if task.exists() else None, inbox=str(state.inbox),
-        archive=str(state.archive), watch_log=str(state.watch_log),
+        task_path=str(task) if task.exists() else None,
+        inbox=str(state.inbox),
+        archive=str(state.archive),
+        watch_log=str(state.watch_log),
     )
     path = state.root / "IMPOSSIBLE.md"
     write_atomic(path, render_impossible(report))
@@ -497,7 +578,9 @@ def cmd_post(args: argparse.Namespace) -> int:
             for line in route_late(state, repo, only=[path]):
                 print(line)
         except (FlowError, HerdrError) as exc:
-            print(f"herdr-flow: no se pudo evaluar si el hallazgo es tardío: {exc}", file=sys.stderr)
+            print(
+                f"herdr-flow: no se pudo evaluar si el hallazgo es tardío: {exc}", file=sys.stderr
+            )
     return EXIT_OK
 
 
@@ -611,8 +694,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     if args.role:
         if args.role not in gates:
             raise FlowError(
-                f"repo {args.repo!r}: unknown gate {args.role!r} "
-                f"(have: {', '.join(sorted(gates))})"
+                f"repo {args.repo!r}: unknown gate {args.role!r} (have: {', '.join(sorted(gates))})"
             )
         roles = [args.role]
     else:
@@ -630,8 +712,10 @@ def cmd_review(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     profiles = gate_profiles(config)
-    briefs = [(role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash))
-              for role in roles]
+    briefs = [
+        (role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash))
+        for role in roles
+    ]
 
     if args.dry_run:
         for _role, brief in briefs:
@@ -640,8 +724,26 @@ def cmd_review(args: argparse.Namespace) -> int:
         print(f"[dry run] no se envió nada; el diff {diff_hash} sigue sin revisar")
         return EXIT_OK
 
-    errors = prompt_gates(repo, briefs, parallel=not args.serial, state=state,
-                          round_number=current)
+    checks = pre_review_checks_for(config, repo)
+    if checks:
+        outcome = _apply_precheck(
+            checks,
+            cwd,
+            diff_hash,
+            state,
+            current=current,
+            verify_cfg=verify_config_for(config, repo),
+        )
+        if not outcome.passed:
+            names = ", ".join(result.check.name for result in outcome.blocking_failures)
+            finding = state.inbox / f"precheck-{diff_hash}.md"
+            print(
+                f"{args.repo}: precheck failed for diff {diff_hash}: {names} (finding: {finding})",
+                file=sys.stderr,
+            )
+            return EXIT_GATE
+
+    errors = prompt_gates(repo, briefs, parallel=not args.serial, state=state, round_number=current)
     if errors:
         for role, detail in errors:
             print(f"herdr-flow: {gates[role]} ({role}) failed: {detail}", file=sys.stderr)
@@ -656,11 +758,323 @@ def cmd_review(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _candidate_change(cwd: str) -> Change | None:
+    paths = candidate_paths(cwd)
+    return None if paths is None else classify(paths)
+
+
+def run_pre_review_checks(
+    checks: tuple[PreReviewCheck, ...], cwd: str
+) -> tuple[CheckRunResult, ...]:
+    """Run the configured commands without a shell, capturing combined output.
+
+    Each command runs in its own session, so a timeout kills its whole process group:
+    a dev server or browser it started must not outlive the check and hold its ports.
+    """
+    results: list[CheckRunResult] = []
+    for check in checks:
+        try:
+            proc = subprocess.Popen(
+                list(check.cmd),
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            results.append(CheckRunResult(check, None, f"failed to start command: {exc}"))
+            continue
+        try:
+            output, _ = proc.communicate(timeout=check.timeout_s)
+            exit_code: int | None = proc.returncode
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            output, _ = proc.communicate()
+            exit_code = None
+            timed_out = True
+        output = output or ""
+        executed = executed_count(output) if check.kind == "tests" else None
+        results.append(
+            CheckRunResult(check, exit_code, output, timed_out=timed_out, executed_tests=executed)
+        )
+    return tuple(results)
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """SIGKILL the session ``proc`` leads; once all its members die the pipe closes."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def pre_review_checks_for(config: dict, repo: dict) -> tuple[PreReviewCheck, ...]:
+    """The configured pre-review checks of ``repo``'s entry; empty when absent."""
+    repos = config.get("repos") or {}
+    key = repo.get("base") or repo.get("name")
+    entry = repos.get(key) if isinstance(repos, dict) else None
+    if not isinstance(entry, dict):
+        return ()
+    checks = parse_pre_review_checks(entry)
+    verify_cfg = parse_verify_config(entry)
+    if verify_cfg is not None:
+        checks += (verify_as_precheck(verify_cfg),)
+    return checks
+
+
+def verify_config_for(config: dict, repo: dict) -> VerifyConfig | None:
+    """The optional runtime verification config of ``repo``'s raw config entry."""
+    repos = config.get("repos") or {}
+    key = repo.get("base") or repo.get("name")
+    entry = repos.get(key) if isinstance(repos, dict) else None
+    return parse_verify_config(entry) if isinstance(entry, dict) else None
+
+
+def _flow_secrets(cwd: str) -> frozenset[str]:
+    """Values to mask in flow output: environment variables whose name says secret
+    (``*TOKEN*``, ``*PASSWORD*``...) and every secret value of the repo's ``.env``.
+
+    The rest of the environment is not a secret source: ``TERM_PROGRAM=herdr`` or
+    ``PAGER=less`` would blank every ``.herdr/`` path and every ``unless``.
+    """
+    named = "\n".join(
+        f"{key}={value}"
+        for key, value in os.environ.items()
+        if any(hint in key.upper() for hint in SECRET_KEY_HINTS)
+    )
+    try:
+        dotenv = (Path(cwd) / ".env").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        dotenv = ""
+    return env_values(named) | env_values(dotenv)
+
+
+def _redact_flow_text(text: str, cwd: str) -> str:
+    return redact(text, _flow_secrets(cwd))
+
+
+_ARTIFACT_CLOCK_SLACK_S = 1.0
+"""How much older than the run start an artifact may look and still count as its own: file
+mtimes come from a coarser clock than ``time.time()``."""
+
+
+def _collect_verify_artifacts(cwd: str, verify_cfg: VerifyConfig, since: float) -> tuple[str, ...]:
+    """Files under the artifacts dir written since ``since`` (a ``time.time()`` value).
+
+    Older files are left alone but not listed: they are evidence of an earlier run or
+    another diff, never of this one.
+    """
+    base = Path(cwd)
+    root = base / verify_cfg.artifacts_dir
+    if not root.is_dir():
+        return ()
+    resolved_root = root.resolve()
+    artifacts: list[str] = []
+    for path in root.rglob("*"):
+        try:
+            if not path.is_file() or not path.resolve().is_relative_to(resolved_root):
+                continue
+            if path.stat().st_mtime < since - _ARTIFACT_CLOCK_SLACK_S:
+                continue
+        except OSError:
+            continue
+        artifacts.append(path.relative_to(base).as_posix())
+    return tuple(sorted(artifacts)[:50])
+
+
+def _write_verify_summary(
+    cwd: str,
+    diff_hash: str,
+    state: "RepoState",
+    outcome: PrecheckOutcome,
+    verify_cfg: VerifyConfig,
+    since: float,
+) -> None:
+    checks: list[tuple[str, str]] = []
+    for result in outcome.results:
+        if result in outcome.blocking_failures:
+            prefix = "fail"
+        elif result in outcome.warnings:
+            prefix = "warn"
+        else:
+            checks.append((_redact_flow_text(result.check.name, cwd), "ok"))
+            continue
+        if result.timed_out:
+            detail = f"timed out after {result.check.timeout_s:g}s"
+        elif result.exit_code is None:
+            detail = "did not run"
+        else:
+            detail = f"exit code {result.exit_code}"
+        checks.append(
+            (
+                _redact_flow_text(result.check.name, cwd),
+                _redact_flow_text(f"{prefix} ({detail})", cwd),
+            )
+        )
+    payload = {
+        "diff_hash": _redact_flow_text(diff_hash, cwd),
+        "checks": [[name, status] for name, status in checks],
+        "artifacts": [
+            _redact_flow_text(path, cwd)
+            for path in _collect_verify_artifacts(cwd, verify_cfg, since)
+        ],
+        "feature_map": _redact_flow_text(verify_cfg.feature_map, cwd),
+    }
+    state.root.mkdir(parents=True, exist_ok=True)
+    write_atomic(
+        state.root / f"verify_summary.{diff_hash}.json",
+        json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n",
+    )
+
+
+def _format_precheck_warnings(diff_hash: str, outcome: PrecheckOutcome) -> str:
+    lines = [
+        f"<!-- herdr-flow precheck diff={diff_hash} -->",
+        "minor: deterministic pre-review checks reported warnings for this diff.",
+    ]
+    for result in outcome.warnings:
+        if result.timed_out:
+            status = "timed out"
+        elif result.exit_code is None:
+            status = "did not run"
+        else:
+            status = f"exit code {result.exit_code}"
+        lines.extend(
+            [
+                "",
+                f"### {result.check.name} ({result.check.mode}) - {status}",
+                f"command: `{shlex.join(result.check.cmd)}`",
+            ]
+        )
+        tail = result.output[-1200:].rstrip()
+        if tail:
+            lines.extend(["```text", tail, "```"])
+    return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True, slots=True)
+class _PrecheckRun:
+    """A judged pre-review run, not yet journaled nor materialized."""
+
+    outcome: PrecheckOutcome
+    started_monotonic: float
+    started_wall: float
+
+
+def _run_prechecks(
+    checks: tuple[PreReviewCheck, ...], cwd: str, state: "RepoState"
+) -> _PrecheckRun:
+    """Run and judge the pre-review checks; nothing is written."""
+    started_monotonic = time.monotonic()
+    started_wall = time.time()
+    results = run_pre_review_checks(checks, cwd)
+    outcome = evaluate_prechecks(
+        results, change=_candidate_change(cwd), baseline=state.test_baseline()
+    )
+    return _PrecheckRun(outcome, started_monotonic, started_wall)
+
+
+def _record_precheck(
+    run: _PrecheckRun,
+    cwd: str,
+    diff_hash: str,
+    state: "RepoState",
+    *,
+    current: int,
+    verify_cfg: VerifyConfig | None = None,
+) -> PrecheckOutcome:
+    """Journal a judged run and materialize its summary, warnings and findings."""
+    outcome = run.outcome
+    if verify_cfg is not None:
+        _write_verify_summary(cwd, diff_hash, state, outcome, verify_cfg, run.started_wall)
+    if not outcome.passed:
+        event_result = "fail"
+    elif outcome.warnings:
+        event_result = "warn"
+    else:
+        event_result = "ok"
+    state.record_event(
+        "flow", "precheck", event_result, current, duration_ms=elapsed_ms(run.started_monotonic)
+    )
+    if outcome.warnings:
+        state.ensure()
+        warning_text = _format_precheck_warnings(diff_hash, outcome)
+        if verify_cfg is not None:
+            warning_text = _redact_flow_text(warning_text, cwd)
+        (state.inbox / f"warn-precheck-{diff_hash}.md").write_text(warning_text, encoding="utf-8")
+    if not outcome.passed:
+        state.ensure()
+        finding_text = format_precheck_finding(diff_hash, outcome)
+        if verify_cfg is not None:
+            finding_text = _redact_flow_text(finding_text, cwd)
+        (state.inbox / f"precheck-{diff_hash}.md").write_text(finding_text, encoding="utf-8")
+    return outcome
+
+
+def _apply_precheck(
+    checks: tuple[PreReviewCheck, ...],
+    cwd: str,
+    diff_hash: str,
+    state: "RepoState",
+    *,
+    current: int,
+    verify_cfg: VerifyConfig | None = None,
+) -> PrecheckOutcome:
+    """Run, judge, journal and materialize findings for the pre-review checks."""
+    run = _run_prechecks(checks, cwd, state)
+    return _record_precheck(run, cwd, diff_hash, state, current=current, verify_cfg=verify_cfg)
+
+
+def cmd_precheck(args: argparse.Namespace) -> int:
+    """Run the repo's deterministic pre-review checks on the current diff."""
+    config = load_config(args.config)
+    repo = resolve_flow(config, args.repo, args.state_dir)
+    verify_cfg = verify_config_for(config, repo)
+    checks = pre_review_checks_for(config, repo)
+    if not checks:
+        print(f"{args.repo}: no pre_review_checks configured")
+        return EXIT_OK
+    if args.dry_run:
+        for check in checks:
+            print(
+                f"{check.name} ({check.mode}, {check.kind}, timeout {check.timeout_s:g}s): "
+                f"{shlex.join(check.cmd)}"
+            )
+        return EXIT_OK
+    state = RepoState(args.state_dir, args.repo)
+    cwd = args.cwd or flow_cwd(state, repo)
+    diff_hash = candidate_hash(cwd)
+    outcome = _apply_precheck(
+        checks, cwd, diff_hash, state, current=state.round(), verify_cfg=verify_cfg
+    )
+    for result in outcome.results:
+        if result in outcome.blocking_failures:
+            status = "fail"
+        elif result in outcome.warnings:
+            status = "warn"
+        else:
+            status = "ok"
+        print(f"{result.check.name}: {status}")
+    if not outcome.passed:
+        names = ", ".join(result.check.name for result in outcome.blocking_failures)
+        finding = state.inbox / f"precheck-{diff_hash}.md"
+        print(
+            f"{args.repo}: precheck failed for diff {diff_hash}: {names} (finding: {finding})",
+            file=sys.stderr,
+        )
+        return EXIT_GATE
+    print(f"{args.repo}: precheck passed for diff {diff_hash}")
+    return EXIT_OK
+
+
 def candidate_paths(cwd: str) -> list[str] | None:
     """Paths the uncommitted candidate touches (tracked changes and untracked, not ignored)."""
     names: list[str] = []
-    for args in (["diff", "--name-only", "--no-renames", "-z", "HEAD"],
-                 ["ls-files", "--others", "--exclude-standard", "-z"]):
+    for args in (
+        ["diff", "--name-only", "--no-renames", "-z", "HEAD"],
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    ):
         proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
         if proc.returncode != 0 and args[0] != "diff":  # `diff HEAD` fails before a first commit
             return None
@@ -751,7 +1165,9 @@ def cmd_verdict(args: argparse.Namespace) -> int:
         verdict = require_tests(args, state, repo)
     elif mode == "warn":
         warn_untested(args, state, repo)
-    (state.verdict_dir / f"{args.role}.{args.diff_hash}").write_text(verdict + "\n", encoding="utf-8")
+    (state.verdict_dir / f"{args.role}.{args.diff_hash}").write_text(
+        verdict + "\n", encoding="utf-8"
+    )
     state.record_event(args.role, "verdict", verdict, state.round())
     print(f"{args.repo}: {args.role} -> {verdict} @ {args.diff_hash}")
     return EXIT_OK
@@ -764,8 +1180,11 @@ def cmd_tests_baseline(args: argparse.Namespace) -> int:
     output = read_tests_output(args.tests_output)
     count = executed_count(output) if output is not None else None
     if not count:
-        print(f"herdr-flow: {args.repo}: no encuentro cuántos tests ejecutó esa salida "
-              "(o ejecutó 0); la base no se guardó", file=sys.stderr)
+        print(
+            f"herdr-flow: {args.repo}: no encuentro cuántos tests ejecutó esa salida "
+            "(o ejecutó 0); la base no se guardó",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
     RepoState(args.state_dir, args.repo).save_test_baseline(count)
     print(f"{args.repo}: base de tests = {count}")
@@ -788,7 +1207,9 @@ def cmd_gate(args: argparse.Namespace) -> int:
             f"herdr-flow gate: commit bloqueado ({args.repo}, diff {diff_hash}). "
             f"sin review: {', '.join(missing) or '-'}; fail: {', '.join(failed) or '-'}; "
             f"hallazgos pendientes: {len(pending)}. La review corre sola (watcher); "
-            "esperá el OK.", file=sys.stderr)
+            "esperá el OK.",
+            file=sys.stderr,
+        )
         return EXIT_GATE
     print(f"herdr-flow gate: ok, diff {diff_hash} aprobado por {', '.join(repo['gates'])}")
     return EXIT_OK
@@ -931,8 +1352,7 @@ def flow_pr(state: RepoState, repo: dict) -> dict | None:
     return info
 
 
-def current_hash_or_none(state: RepoState, repo: dict,
-                         index_dir: Path | None = None) -> str | None:
+def current_hash_or_none(state: RepoState, repo: dict, index_dir: Path | None = None) -> str | None:
     cwd = read_text(state.cwd_file)
     if not cwd or not Path(cwd).is_dir():
         return None
@@ -942,29 +1362,36 @@ def current_hash_or_none(state: RepoState, repo: dict,
         return None
 
 
-def create_issue(state: RepoState, repo: dict, path: Path, role: str, diff_hash: str,
-                 pr_url: str) -> str:
+def create_issue(
+    state: RepoState, repo: dict, path: Path, role: str, diff_hash: str, pr_url: str
+) -> str:
     text = path.read_text(encoding="utf-8")
     body = FINDING_HEADER.sub("", text).strip()
     sev = re.search(r"(?i)\b(blocker|major|minor)\b", body)
     loc = re.search(r"[\w./-]+\.\w+:\d+(?:-\d+)?", body)
     first = re.sub(r"[*`#]", "", body.splitlines()[0] if body else "hallazgo").strip()
     title = f"[review tardía · {role}] {first[:90]}"
-    issue = "\n".join([
-        "Hallazgo tardío de la review automática de herdr-flow: llegó después de que el PR se mergeó.",
-        "",
-        f"- **Rol del reviewer:** {role}",
-        f"- **Severidad:** {sev.group(1).lower() if sev else 'sin indicar'}",
-        f"- **Archivo:línea:** {loc.group(0) if loc else 'sin indicar'}",
-        f"- **PR:** {pr_url}",
-        f"- **Diff revisado:** `{diff_hash}` · flow `{repo['name']}`",
-        "",
-        "### Hallazgo",
-        "",
-        body,
-    ])
-    proc = subprocess.run(["gh", "issue", "create", "--title", title, "--body", issue],
-                          cwd=flow_dir(state, repo), capture_output=True, text=True)
+    issue = "\n".join(
+        [
+            "Hallazgo tardío de la review automática de herdr-flow: llegó después de que el PR se mergeó.",
+            "",
+            f"- **Rol del reviewer:** {role}",
+            f"- **Severidad:** {sev.group(1).lower() if sev else 'sin indicar'}",
+            f"- **Archivo:línea:** {loc.group(0) if loc else 'sin indicar'}",
+            f"- **PR:** {pr_url}",
+            f"- **Diff revisado:** `{diff_hash}` · flow `{repo['name']}`",
+            "",
+            "### Hallazgo",
+            "",
+            body,
+        ]
+    )
+    proc = subprocess.run(
+        ["gh", "issue", "create", "--title", title, "--body", issue],
+        cwd=flow_dir(state, repo),
+        capture_output=True,
+        text=True,
+    )
     if proc.returncode != 0:
         raise HerdrError(f"gh issue create falló: {(proc.stderr or proc.stdout).strip()}")
     url = proc.stdout.strip().splitlines()[-1]
@@ -976,8 +1403,13 @@ def create_issue(state: RepoState, repo: dict, path: Path, role: str, diff_hash:
     return url
 
 
-def route_late(state: RepoState, repo: dict, only: list[Path] | None = None,
-               all_pending: bool = False, index_dir: Path | None = None) -> list[str]:
+def route_late(
+    state: RepoState,
+    repo: dict,
+    only: list[Path] | None = None,
+    all_pending: bool = False,
+    index_dir: Path | None = None,
+) -> list[str]:
     """Late finding (hash != current diff): PR open -> stays for the next drain;
     PR merged -> GitHub issue, never sent to the developer."""
     files = only if only is not None else state.pending()
@@ -997,18 +1429,32 @@ def route_late(state: RepoState, repo: dict, only: list[Path] | None = None,
     if not pr:
         return [f"{len(late)} hallazgo(s) tardío(s) sin PR: quedan en la bandeja"]
     if pr.get("state") != "MERGED":
-        return [f"{len(late)} hallazgo(s) tardío(s), PR {pr['url']} {pr.get('state')}: "
-                "entran en el próximo drain"]
+        return [
+            f"{len(late)} hallazgo(s) tardío(s), PR {pr['url']} {pr.get('state')}: "
+            "entran en el próximo drain"
+        ]
     out = []
     for path, role, diff_hash in late:
-        out.append(f"PR mergeado: issue {create_issue(state, repo, path, role, diff_hash, pr['url'])}")
+        out.append(
+            f"PR mergeado: issue {create_issue(state, repo, path, role, diff_hash, pr['url'])}"
+        )
     return out
 
 
 DEFAULT_STACK_THRESHOLD = 400
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-LOCKFILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "poetry.lock",
-             "Cargo.lock", "go.sum", "composer.lock", "Gemfile.lock", "uv.lock"}
+LOCKFILES = {
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "Cargo.lock",
+    "go.sum",
+    "composer.lock",
+    "Gemfile.lock",
+    "uv.lock",
+}
 PART_RE = re.compile(r"^(.*)-part(\d+)$")
 STACKED_MARKER = "Entregalo como stacked PRs"
 
@@ -1034,14 +1480,16 @@ def stack_threshold(config: dict, repo: dict) -> int:
     """Changed lines above which delivery becomes stacked PRs; 0 disables it."""
     defaults = config.get("defaults") or {}
     value = repo_entry(config, repo).get(
-        "stack_threshold_lines", defaults.get("stack_threshold_lines", DEFAULT_STACK_THRESHOLD))
+        "stack_threshold_lines", defaults.get("stack_threshold_lines", DEFAULT_STACK_THRESHOLD)
+    )
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise FlowError(f"repo {repo['base']!r}: 'stack_threshold_lines' must be an integer >= 0")
     return value
 
 
-def stacked_delivery_steps(branch: str, base: str, pr: dict | None, msg: str,
-                           diff_hash: str, size: int, threshold: int) -> list[str]:
+def stacked_delivery_steps(
+    branch: str, base: str, pr: dict | None, msg: str, diff_hash: str, size: int, threshold: int
+) -> list[str]:
     """Split one approved diff into a chain of PRs, each based on the previous branch.
 
     Slice 1 lands on the current branch (opens its PR or extends the open one);
@@ -1057,35 +1505,116 @@ def stacked_delivery_steps(branch: str, base: str, pr: dict | None, msg: str,
         first = _harness().render("flow.stacked_first_open", branch=branch, url=pr["url"])
     else:
         first = _harness().render("flow.stacked_first_new", base=base, branch=branch)
-    return _harness().render(
-        "flow.stacked_delivery", diff_hash=diff_hash, size=str(size), threshold=str(threshold),
-        marker=STACKED_MARKER, slices=str(slices), msg=msg, branch=branch, first=first,
-        next=nxt, after=after).split("\n")
+    return (
+        _harness()
+        .render(
+            "flow.stacked_delivery",
+            diff_hash=diff_hash,
+            size=str(size),
+            threshold=str(threshold),
+            marker=STACKED_MARKER,
+            slices=str(slices),
+            msg=msg,
+            branch=branch,
+            first=first,
+            next=nxt,
+            after=after,
+        )
+        .split("\n")
+    )
 
 
-def delivery_prompt(config: dict, repo: dict, state: RepoState, diff_hash: str,
-                    index_dir: Path | None = None) -> str:
+def _read_verify_summary(state: RepoState, diff_hash: str) -> VerificationSummary | None:
+    path = state.root / f"verify_summary.{diff_hash}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, UnicodeError, json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_diff_hash = data.get("diff_hash")
+    raw_checks = data.get("checks")
+    raw_artifacts = data.get("artifacts")
+    feature_map = data.get("feature_map")
+    if (
+        not isinstance(raw_diff_hash, str)
+        or raw_diff_hash != diff_hash
+        or not isinstance(raw_checks, list)
+        or not isinstance(raw_artifacts, list)
+        or (feature_map is not None and not isinstance(feature_map, str))
+    ):
+        return None
+    checks: list[tuple[str, str]] = []
+    for item in raw_checks:
+        if (
+            not isinstance(item, list)
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or not isinstance(item[1], str)
+        ):
+            return None
+        checks.append((item[0], item[1]))
+    if not all(isinstance(item, str) for item in raw_artifacts):
+        return None
+    return VerificationSummary(
+        diff_hash=raw_diff_hash,
+        checks=tuple(checks),
+        artifacts=tuple(raw_artifacts),
+        feature_map=feature_map,
+    )
+
+
+def delivery_prompt(
+    config: dict, repo: dict, state: RepoState, diff_hash: str, index_dir: Path | None = None
+) -> str:
     cwd = flow_dir(state, repo)
     branch = read_text(state.branch_file) or git_out(cwd, "rev-parse", "--abbrev-ref", "HEAD")
-    base = (read_text(state.base_file) or repo_entry(config, repo).get("base_branch")
-            or default_base(cwd))
+    base = (
+        read_text(state.base_file)
+        or repo_entry(config, repo).get("base_branch")
+        or default_base(cwd)
+    )
     key = commit_key(config, repo, branch)
     pr = flow_pr(state, repo)
-    msg = (_harness().render("flow.commit_msg_key", commit_key=key) if key
-           else _harness().render("flow.commit_msg_infer"))
+    msg = (
+        _harness().render("flow.commit_msg_key", commit_key=key)
+        if key
+        else _harness().render("flow.commit_msg_infer")
+    )
     threshold = stack_threshold(config, repo)
     size = diff_lines(cwd, index_dir) if threshold else 0
     if threshold and size > threshold:
-        return "\n".join(stacked_delivery_steps(branch, base, pr, msg, diff_hash, size, threshold))
-    if pr and pr.get("state") == "OPEN":
-        pr_step = _harness().render("flow.pr_open", url=pr["url"])
+        prompt = "\n".join(
+            stacked_delivery_steps(branch, base, pr, msg, diff_hash, size, threshold)
+        )
     else:
-        pr_step = _harness().render("flow.pr_new", base=base, branch=branch, diff_hash=diff_hash)
-    return _harness().render("flow.delivery", repo=repo["name"], diff_hash=diff_hash, msg=msg,
-                             branch=branch, pr_step=pr_step)
+        if pr and pr.get("state") == "OPEN":
+            pr_step = _harness().render("flow.pr_open", url=pr["url"])
+        else:
+            pr_step = _harness().render(
+                "flow.pr_new", base=base, branch=branch, diff_hash=diff_hash
+            )
+        prompt = _harness().render(
+            "flow.delivery",
+            repo=repo["name"],
+            diff_hash=diff_hash,
+            msg=msg,
+            branch=branch,
+            pr_step=pr_step,
+        )
+    summary = _read_verify_summary(state, diff_hash)
+    if summary is None:
+        return prompt
+    return (
+        prompt.rstrip("\n")
+        + "\n\n"
+        + format_verification_section(summary, redact_fn=lambda text: _redact_flow_text(text, cwd))
+    )
 
 
-def delivery_issue_for(config: dict, repo: dict, state: RepoState, pr: dict) -> DeliveryIssue | None:
+def delivery_issue_for(
+    config: dict, repo: dict, state: RepoState, pr: dict
+) -> DeliveryIssue | None:
     """Apply the delivery rules to a PR `flow_pr` found (reads its title only when needed)."""
     key = commit_key(config, repo, read_text(state.branch_file) or "")
     url = pr.get("url") or ""
@@ -1094,17 +1623,22 @@ def delivery_issue_for(config: dict, repo: dict, state: RepoState, pr: dict) -> 
     if key and pr_state == "OPEN":
         info = gh_json(flow_dir(state, repo), "pr", "view", url, "--json", "title")
         title = info.get("title") if info else None
-    return check_delivery(repo["name"], ObservedPr(url, pr_state, title), key,
-                          state.accepted_delivery())
+    return check_delivery(
+        repo["name"], ObservedPr(url, pr_state, title), key, state.accepted_delivery()
+    )
 
 
 def record_worktree(state: RepoState, repo: dict) -> None:
     """On close, journal whether ``git status --porcelain`` is clean (unknown records nothing)."""
-    proc = subprocess.run(["git", "-C", flow_dir(state, repo), "status", "--porcelain"],
-                          capture_output=True, text=True)
+    proc = subprocess.run(
+        ["git", "-C", flow_dir(state, repo), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
     if proc.returncode == 0:
-        state.record_event("flow", "worktree", "fail" if proc.stdout.strip() else "ok",
-                           state.round())
+        state.record_event(
+            "flow", "worktree", "fail" if proc.stdout.strip() else "ok", state.round()
+        )
 
 
 def check_awaited_delivery(config: dict, repo: dict, state: RepoState, log) -> None:
@@ -1166,8 +1700,9 @@ def unit_name(key: str) -> str:
     return "herdr-flow-watch-" + re.sub(r"[^A-Za-z0-9]+", "-", key).strip("-")
 
 
-def record_flow(state_dir: Path, key: str, cwd: str, base: str | None = None,
-                task: str | None = None) -> None:
+def record_flow(
+    state_dir: Path, key: str, cwd: str, base: str | None = None, task: str | None = None
+) -> None:
     """Remember where this flow lives, install its gate, start its watcher.
 
     Re-arming starts a new task: the contract is sent again and the stored task is
@@ -1205,10 +1740,25 @@ def start_watcher(state_dir: Path, key: str) -> str:
         if name in ("HERDR_SESSION", "HERDR_SOCKET", "HERDR_SOCKET_PATH"):
             env.append(f"--setenv={name}={value}")
     proc = subprocess.run(
-        ["systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet",
-         "--property=Restart=on-failure", "--property=RestartSec=10", *env,
-         sys.executable, me, "--state-dir", str(state_dir), "watch", key],
-        capture_output=True, text=True)
+        [
+            "systemd-run",
+            "--user",
+            f"--unit={unit}",
+            "--collect",
+            "--quiet",
+            "--property=Restart=on-failure",
+            "--property=RestartSec=10",
+            *env,
+            sys.executable,
+            me,
+            "--state-dir",
+            str(state_dir),
+            "watch",
+            key,
+        ],
+        capture_output=True,
+        text=True,
+    )
     if proc.returncode != 0:
         return f"FALLO systemd-run: {(proc.stderr or proc.stdout).strip()}"
     return f"systemd --user {unit} (log: {RepoState(state_dir, key).watch_log})"
@@ -1265,8 +1815,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             worker_blocked_notified = True
             what = "push/PR" if awaiting.exists() else "un comando"
             log(f"developer bloqueado esperando confirmación humana ({what}): aviso")
-            HERDR.notify(f"herdr-flow: {repo['name']} developer en pausa",
-                         f"El developer pide confirmación ({what}) en su panel.")
+            HERDR.notify(
+                f"herdr-flow: {repo['name']} developer en pausa",
+                f"El developer pide confirmación ({what}) en su panel.",
+            )
         elif status != "blocked":
             worker_blocked_notified = False
         if status not in FINISHED:
@@ -1303,8 +1855,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
             log("otro ciclo en curso, salteo")
             continue
         try:
-            run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_worker,
-                      index_dir)
+            run_cycle(
+                args, repo, state, roles, profiles, cwd, diff_hash, log, tell_worker, index_dir
+            )
         except (FlowError, HerdrError) as exc:
             log(f"ciclo con error: {exc}")
         finally:
@@ -1326,8 +1879,11 @@ def handle_idle_pending(args, repo, state, log, index_dir: Path | None = None) -
             return
         pr = flow_pr(state, repo)
         if pr and pr.get("state") == "OPEN":
-            rc = cmd_drain(argparse.Namespace(config=args.config, state_dir=args.state_dir,
-                                              repo=args.repo, dry_run=False))
+            rc = cmd_drain(
+                argparse.Namespace(
+                    config=args.config, state_dir=args.state_dir, repo=args.repo, dry_run=False
+                )
+            )
             log(f"drain de hallazgos tardíos (PR abierto) rc={rc}")
     except (FlowError, HerdrError) as exc:
         log(f"tardíos con error: {exc}")
@@ -1336,8 +1892,9 @@ def handle_idle_pending(args, repo, state, log, index_dir: Path | None = None) -
         handle.close()
 
 
-def deliver(args, repo, state, diff_hash, log, tell_worker, preface: str = "",
-            index_dir: Path | None = None) -> None:
+def deliver(
+    args, repo, state, diff_hash, log, tell_worker, preface: str = "", index_dir: Path | None = None
+) -> None:
     config = load_config(args.config)
     sync_flow_branch(state)
     text = delivery_prompt(config, repo, state, diff_hash, index_dir)
@@ -1347,8 +1904,10 @@ def deliver(args, repo, state, diff_hash, log, tell_worker, preface: str = "",
     if not pr or stacked:
         state.awaiting_file.write_text("1\n")
         state.record_event("flow", "delivery", "asked", state.round())
-        log(f"entrega: PR {pr.get('url') if pr else 'todavía no (lo sigo esperando)'} "
-            f"estado={pr.get('state') if pr else '-'}")
+        log(
+            f"entrega: PR {pr.get('url') if pr else 'todavía no (lo sigo esperando)'} "
+            f"estado={pr.get('state') if pr else '-'}"
+        )
         return
     # The PR already exists: it gets the same delivery checks as one found later.
     settle_delivery(config, repo, state, pr, log)
@@ -1359,25 +1918,71 @@ def _agent_status(name: str) -> str | None:
     return info.agent_status if info else None
 
 
-def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_worker,
-              index_dir: Path | None = None) -> None:
+def run_cycle(
+    args,
+    repo,
+    state,
+    roles,
+    profiles,
+    cwd,
+    diff_hash,
+    log,
+    tell_worker,
+    index_dir: Path | None = None,
+) -> None:
     current = state.round()
     started = time.monotonic()
     log(f"review diff={diff_hash} ronda={current}/{repo['max_rounds']}")
-    briefs = [(role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash))
-              for role in roles]
+    config_path = getattr(args, "config", None)
+    if config_path:
+        config = load_config(config_path)
+        checks = pre_review_checks_for(config, repo)
+        if checks:
+            run = _run_prechecks(checks, cwd, state)
+            # Like the gates below: a result on a tree that moved meanwhile is about no diff.
+            if candidate_hash(cwd, index_dir) != diff_hash:
+                log("el diff cambió durante el precheck: se descarta y se re-revisa")
+                return
+            outcome = _record_precheck(
+                run,
+                cwd,
+                diff_hash,
+                state,
+                current=current,
+                verify_cfg=verify_config_for(config, repo),
+            )
+            if not outcome.passed:
+                names = ", ".join(result.check.name for result in outcome.blocking_failures)
+                log(f"precheck falló ({names}): no se despiertan los gates, vuelve al developer")
+                state.processed_file.write_text(diff_hash + "\n")
+                rc = cmd_drain(
+                    argparse.Namespace(
+                        config=args.config, state_dir=args.state_dir, repo=args.repo, dry_run=False
+                    )
+                )
+                log(f"drain rc={rc}")
+                if rc == EXIT_CAP:
+                    log("tope de rondas: el watcher no vuelve a mandar nada para este diff")
+                return
+            if outcome.warnings:
+                log(f"precheck con {len(outcome.warnings)} aviso(s) no bloqueante(s)")
+    briefs = [
+        (role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash))
+        for role in roles
+    ]
     errors = prompt_gates(repo, briefs, parallel=True, state=state, round_number=current)
     for role, detail in errors:
         log(f"gate {role} falló: {detail}")
     stuck = [role for role in roles if _agent_status(repo["gates"][role]) == "blocked"]
     if stuck:
         state.processed_file.write_text(diff_hash + "\n")
-        state.record_event("flow", "review", "blocked", current,
-                           duration_ms=elapsed_ms(started))
+        state.record_event("flow", "review", "blocked", current, duration_ms=elapsed_ms(started))
         log(f"gate(s) {stuck} bloqueados esperando a un humano: aviso y no sigo con este diff")
-        HERDR.notify(f"herdr-flow: {repo['name']} gate bloqueado",
-                     f"{', '.join(stuck)} espera tu confirmación en su panel. "
-                     f"Diff {diff_hash} sin cerrar; si lo resolvés, el gate publica su veredicto.")
+        HERDR.notify(
+            f"herdr-flow: {repo['name']} gate bloqueado",
+            f"{', '.join(stuck)} espera tu confirmación en su panel. "
+            f"Diff {diff_hash} sin cerrar; si lo resolvés, el gate publica su veredicto.",
+        )
         return
     if candidate_hash(cwd, index_dir) != diff_hash:
         log("el diff cambió durante la review: se descarta y se re-revisa")
@@ -1388,7 +1993,10 @@ def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_work
     state.set_reviewed_round(current)
     verdicts = verdicts_for(state, roles, diff_hash)
     state.record_event(
-        "flow", "review", "pass" if all(v == "pass" for v in verdicts.values()) else "fail", current,
+        "flow",
+        "review",
+        "pass" if all(v == "pass" for v in verdicts.values()) else "fail",
+        current,
         duration_ms=elapsed_ms(started),
     )
     log(f"veredictos {verdicts} pendientes={len(state.pending())}")
@@ -1396,11 +2004,13 @@ def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_work
         if verdict is None:
             path = state.inbox / f"{role}-noverdict-{diff_hash}.md"
             state.ensure()
-            path.write_text(f"El gate {role} no publicó veredicto para el diff {diff_hash}; "
-                            "revisá su panel.\n")
+            path.write_text(
+                f"El gate {role} no publicó veredicto para el diff {diff_hash}; revisá su panel.\n"
+            )
         elif verdict == "fail" and not any(p.name.startswith(role + "-") for p in state.pending()):
             (state.inbox / f"{role}-fail-{diff_hash}.md").write_text(
-                f"El gate {role} marcó fail sin detallar hallazgos para el diff {diff_hash}.\n")
+                f"El gate {role} marcó fail sin detallar hallazgos para el diff {diff_hash}.\n"
+            )
     if all(v == "pass" for v in verdicts.values()) and not state.pending():
         log("aprobado: commit + push + PR")
         deliver(args, repo, state, diff_hash, log, tell_worker, index_dir=index_dir)
@@ -1411,14 +2021,18 @@ def run_cycle(args, repo, state, roles, profiles, cwd, diff_hash, log, tell_work
         text = approved_findings_prompt(repo, current, files)
         archive_findings(state, files, current)
         log("aprobado con hallazgos menores: commit + push + PR")
-        deliver(args, repo, state, diff_hash, log, tell_worker, preface=text,
-                index_dir=index_dir)
+        deliver(args, repo, state, diff_hash, log, tell_worker, preface=text, index_dir=index_dir)
         return
-    rc = cmd_drain(argparse.Namespace(config=args.config, state_dir=args.state_dir,
-                                      repo=args.repo, dry_run=False))
+    rc = cmd_drain(
+        argparse.Namespace(
+            config=args.config, state_dir=args.state_dir, repo=args.repo, dry_run=False
+        )
+    )
     log(f"drain rc={rc}")
     if rc == EXIT_CAP:
-        log("tope de rondas: se notificó a Nicolas, el watcher no vuelve a mandar nada para este diff")
+        log(
+            "tope de rondas: se notificó a Nicolas, el watcher no vuelve a mandar nada para este diff"
+        )
 
 
 def cmd_reset(args: argparse.Namespace) -> int:
@@ -1528,8 +2142,9 @@ def persisted_suffix(state_dir: Path | None, key: str) -> str | None:
     return RepoState(state_dir, key).agent_suffix() if state_dir is not None else None
 
 
-def resolve_flow(config: dict, key: str, state_dir: Path | None = None,
-                 agent_suffix: str | None = None) -> dict:
+def resolve_flow(
+    config: dict, key: str, state_dir: Path | None = None, agent_suffix: str | None = None
+) -> dict:
     """Repo config plus the per-flow agent names that flow key must use.
 
     The names carry `agent_suffix` when given, else the suffix persisted for the key
@@ -1588,8 +2203,9 @@ def resolve_workspace(label: str) -> str:
     raise FlowError(f"no workspace {label!r} (have: {known})")
 
 
-def arm_target(config: dict, name: str, state_dir: Path | None = None,
-               agent_suffix: str | None = None) -> dict:
+def arm_target(
+    config: dict, name: str, state_dir: Path | None = None, agent_suffix: str | None = None
+) -> dict:
     """A repo arms developer+qa+review; a parent arms just the orchestrator."""
     parents = config.get("parents") or {}
     if name in parents:
@@ -1613,9 +2229,15 @@ def arm_target(config: dict, name: str, state_dir: Path | None = None,
         raise FlowError(f"repo {name!r}: needs 'workspace' and 'layout' to arm")
     agents = {"developer": flow["worker"]}
     agents.update(flow["gates"])
-    return {"name": name, "workspace": flow["workspace"], "layout": flow["layout"],
-            "agents": agents, "base": flow["base"], "branch": flow["branch_raw"],
-            "path": flow["path"]}
+    return {
+        "name": name,
+        "workspace": flow["workspace"],
+        "layout": flow["layout"],
+        "agents": agents,
+        "base": flow["base"],
+        "branch": flow["branch_raw"],
+        "path": flow["path"],
+    }
 
 
 def suffix_holder(config: dict, state_dir: Path, target: dict, suffix: str) -> str | None:
@@ -1647,9 +2269,15 @@ def build_orchestrator_brief(config: dict, name: str) -> str:
     front = resolve_flow(config, front_key)
     timeout = (config.get("defaults") or {}).get("timeout_ms", DEFAULT_TIMEOUT_MS)
     return _harness().render(
-        "flow.orchestrator_brief", name=name, path=str(parent["path"]), back_key=back_key,
-        front_key=front_key, back_worker=back["worker"], front_worker=front["worker"],
-        timeout=str(timeout))
+        "flow.orchestrator_brief",
+        name=name,
+        path=str(parent["path"]),
+        back_key=back_key,
+        front_key=front_key,
+        back_worker=back["worker"],
+        front_worker=front["worker"],
+        timeout=str(timeout),
+    )
 
 
 def split_target(workspace_id: str, root_pane: str | None) -> Pane:
@@ -1675,10 +2303,17 @@ def split_target(workspace_id: str, root_pane: str | None) -> Pane:
     return panes[0]
 
 
-def arm_worktree(target: dict, workspace_id: str, cwd: str, kind: str,
-                 root_pane: str | None = None, where: str | None = None,
-                 state_dir: Path | None = None, base: str | None = None,
-                 task: str | None = None) -> int:
+def arm_worktree(
+    target: dict,
+    workspace_id: str,
+    cwd: str,
+    kind: str,
+    root_pane: str | None = None,
+    where: str | None = None,
+    state_dir: Path | None = None,
+    base: str | None = None,
+    task: str | None = None,
+) -> int:
     """A worktree workspace already exists: split its root pane instead of applying a recipe."""
     pane = split_target(workspace_id, root_pane)
     root = pane.pane_id
@@ -1731,8 +2366,7 @@ def find_worktree(base_path: str, branch: str) -> Worktree | None:
         if worktree.branch == branch:
             return worktree
     wanted = slugify(branch)
-    matches = [worktree for worktree in linked
-               if slugify(worktree.branch or "") == wanted]
+    matches = [worktree for worktree in linked if slugify(worktree.branch or "") == wanted]
     if len(matches) > 1:
         names = ", ".join(sorted(str(worktree.branch) for worktree in matches))
         raise FlowError(
@@ -1752,34 +2386,48 @@ def fresh_start_point(checkout: str, base: str) -> str:
     last pulled. The main checkout's working tree is never touched (fetch, not pull).
     A repo without an origin remote starts from its local ``base``.
     """
-    if base.startswith("-") or subprocess.run(
+    if (
+        base.startswith("-")
+        or subprocess.run(
             ["git", "-C", checkout, "check-ref-format", "--branch", base],
-            capture_output=True, text=True).returncode != 0:
+            capture_output=True,
+            text=True,
+        ).returncode
+        != 0
+    ):
         raise FlowError(f"{checkout}: not a base branch name: {base!r}")
     if not git_out(checkout, "remote", "get-url", "origin"):
         return base
     refspec = f"+refs/heads/{base}:refs/remotes/origin/{base}"
     try:
-        proc = subprocess.run(["git", "-C", checkout, "fetch", "--quiet", "origin", refspec],
-                              capture_output=True, text=True, timeout=FETCH_TIMEOUT_S)
+        proc = subprocess.run(
+            ["git", "-C", checkout, "fetch", "--quiet", "origin", refspec],
+            capture_output=True,
+            text=True,
+            timeout=FETCH_TIMEOUT_S,
+        )
     except subprocess.TimeoutExpired as exc:
-        raise FlowError(f"{checkout}: git fetch origin {base} timed out; no worktree "
-                        "was created") from exc
+        raise FlowError(
+            f"{checkout}: git fetch origin {base} timed out; no worktree was created"
+        ) from exc
     if proc.returncode != 0:
         detail = proc.stderr.strip() or f"exit {proc.returncode}"
-        raise FlowError(f"{checkout}: git fetch origin {base} failed ({detail}); no worktree "
-                        "was created")
+        raise FlowError(
+            f"{checkout}: git fetch origin {base} failed ({detail}); no worktree was created"
+        )
     return f"origin/{base}"
 
 
-def open_or_create_worktree(target: dict, existing: Worktree | None, trust: bool,
-                            start: str | None = None) -> tuple[str, str, str]:
+def open_or_create_worktree(
+    target: dict, existing: Worktree | None, trust: bool, start: str | None = None
+) -> tuple[str, str, str]:
     """Give this flow its own worktree and return (workspace_id, cwd, root_pane_id)."""
     # Reopen by the branch the worktree actually has: a slugged flow key
     # ("fix-landing") would point at a different branch than git's "fix/landing".
     branch = (existing.branch if existing else None) or target["branch"]
-    opened = HERDR.open_worktree(target["path"], branch, target["name"],
-                                 create=existing is None, trust=trust, base=start)
+    opened = HERDR.open_worktree(
+        target["path"], branch, target["name"], create=existing is None, trust=trust, base=start
+    )
     return opened.workspace_id, opened.path, opened.root_pane_id
 
 
@@ -1804,10 +2452,17 @@ def caller_workspace(target: dict) -> str:
     )
 
 
-def arm_branch_worktree(target: dict, kind: str, blocked: list[str], dry_run: bool,
-                        trust: bool, state_dir: Path | None = None,
-                        base: str | None = None, task: str | None = None,
-                        base_branch: str | None = None) -> int:
+def arm_branch_worktree(
+    target: dict,
+    kind: str,
+    blocked: list[str],
+    dry_run: bool,
+    trust: bool,
+    state_dir: Path | None = None,
+    base: str | None = None,
+    task: str | None = None,
+    base_branch: str | None = None,
+) -> int:
     """One worktree per flow: parallel arms never share a working tree.
 
     A new worktree starts from its base fetched right now (:func:`fresh_start_point`):
@@ -1822,12 +2477,16 @@ def arm_branch_worktree(target: dict, kind: str, blocked: list[str], dry_run: bo
     existing = find_worktree(base_path, target["branch"])
     if dry_run:
         plan = {
-            "would_open_worktree" if existing else "would_create_worktree":
-                (existing.branch if existing else None) or target["branch"],
+            "would_open_worktree" if existing else "would_create_worktree": (
+                existing.branch if existing else None
+            )
+            or target["branch"],
             "cwd": base_path,
             "worktree_path": existing.path if existing else None,
-            "tab": {"workspace": os.environ.get("HERDR_WORKSPACE_ID") or target.get("workspace"),
-                    "label": target["name"]},
+            "tab": {
+                "workspace": os.environ.get("HERDR_WORKSPACE_ID") or target.get("workspace"),
+                "label": target["name"],
+            },
             "agents": target["agents"],
             "kind": kind,
             "existing_agents": blocked,
@@ -1839,8 +2498,7 @@ def arm_branch_worktree(target: dict, kind: str, blocked: list[str], dry_run: bo
     # so a flow in progress never meets a merge conflict it did not ask for.
     start = None
     if existing is None:
-        start = fresh_start_point(
-            base_path, base or base_branch or default_base(base_path))
+        start = fresh_start_point(base_path, base or base_branch or default_base(base_path))
     workspace_id, cwd, root_pane = open_or_create_worktree(target, existing, trust, start)
     print(f"{target['name']}: worktree {cwd}")
 
@@ -1849,8 +2507,9 @@ def arm_branch_worktree(target: dict, kind: str, blocked: list[str], dry_run: bo
     # space, so a parallel flow sits next to the repo instead of far down the list.
     host = caller_workspace(target)
     if host == workspace_id:
-        return arm_worktree(target, workspace_id, cwd, kind, root_pane, state_dir=state_dir,
-                            base=base, task=task)
+        return arm_worktree(
+            target, workspace_id, cwd, kind, root_pane, state_dir=state_dir, base=base, task=task
+        )
 
     root_pane, tab_id = HERDR.move_pane_to_new_tab(root_pane, host, target["name"])
     # herdr drops the worktree workspace on its own once the last pane leaves; a
@@ -1858,8 +2517,17 @@ def arm_branch_worktree(target: dict, kind: str, blocked: list[str], dry_run: bo
     closed = HERDR.close_workspace(workspace_id)
     if not closed.ok and "workspace_not_found" not in closed.detail:
         print(f"  - workspace {workspace_id}: no se pudo cerrar ({closed.detail})", file=sys.stderr)
-    return arm_worktree(target, host, cwd, kind, root_pane, where=f"tab {tab_id} de {host}",
-                        state_dir=state_dir, base=base, task=task)
+    return arm_worktree(
+        target,
+        host,
+        cwd,
+        kind,
+        root_pane,
+        where=f"tab {tab_id} de {host}",
+        state_dir=state_dir,
+        base=base,
+        task=task,
+    )
 
 
 def arm_task(target: dict, args: argparse.Namespace) -> str | None:
@@ -1916,33 +2584,66 @@ def cmd_arm(args: argparse.Namespace) -> int:
         if not (args.cwd and args.workspace_id):
             raise FlowError("--cwd and --workspace-id must be given together")
         if args.dry_run:
-            print(json.dumps({"would_split": args.workspace_id, "cwd": args.cwd,
-                              "agents": target["agents"], "kind": kind,
-                              "existing_agents": blocked},
-                             indent=1, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "would_split": args.workspace_id,
+                        "cwd": args.cwd,
+                        "agents": target["agents"],
+                        "kind": kind,
+                        "existing_agents": blocked,
+                    },
+                    indent=1,
+                    ensure_ascii=False,
+                )
+            )
             return EXIT_OK
-        return arm_worktree(target, args.workspace_id, args.cwd, kind, state_dir=args.state_dir,
-                            base=args.base, task=task)
+        return arm_worktree(
+            target,
+            args.workspace_id,
+            args.cwd,
+            kind,
+            state_dir=args.state_dir,
+            base=args.base,
+            task=task,
+        )
 
     # A branch key is a flow of its own: it gets its own worktree, never a shared one.
     if target.get("branch"):
-        return arm_branch_worktree(target, kind, blocked, args.dry_run, args.trust_repository,
-                                   state_dir=args.state_dir, base=args.base, task=task,
-                                   base_branch=repo_entry(config, target).get("base_branch"))
+        return arm_branch_worktree(
+            target,
+            kind,
+            blocked,
+            args.dry_run,
+            args.trust_repository,
+            state_dir=args.state_dir,
+            base=args.base,
+            task=task,
+            base_branch=repo_entry(config, target).get("base_branch"),
+        )
 
     workspace_id = resolve_workspace(target["workspace"])
 
     if args.dry_run:
-        print(json.dumps(
-            {"would_apply": target["layout"], "workspace": workspace_id,
-             "agents": target["agents"], "kind": kind, "existing_agents": blocked},
-            indent=1, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "would_apply": target["layout"],
+                    "workspace": workspace_id,
+                    "agents": target["agents"],
+                    "kind": kind,
+                    "existing_agents": blocked,
+                },
+                indent=1,
+                ensure_ascii=False,
+            )
+        )
         return EXIT_OK
 
     apply = subprocess.run(
-        ["herdr-layout", "apply", target["layout"],
-         "--workspace", target["workspace"], "--apply"],
-        capture_output=True, text=True,
+        ["herdr-layout", "apply", target["layout"], "--workspace", target["workspace"], "--apply"],
+        capture_output=True,
+        text=True,
     )
     if apply.returncode != 0:
         raise HerdrError(f"herdr-layout apply failed: {(apply.stderr or apply.stdout).strip()}")
@@ -2011,9 +2712,13 @@ def cmd_down(args: argparse.Namespace) -> int:
     panes = live_agents(names)
 
     if args.dry_run:
-        print(json.dumps({"would_close_panes": panes, "agents": names,
-                          "reset_state": not args.keep_state},
-                         indent=1, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"would_close_panes": panes, "agents": names, "reset_state": not args.keep_state},
+                indent=1,
+                ensure_ascii=False,
+            )
+        )
         return EXIT_OK
 
     if args.repo not in (config.get("parents") or {}):
@@ -2046,16 +2751,17 @@ def cmd_down(args: argparse.Namespace) -> int:
     suffix = ""
     if args.repo not in (config.get("parents") or {}):
         try:
-            for line in route_late(RepoState(args.state_dir, args.repo),
-                                   resolve_flow(config, args.repo, args.state_dir),
-                                   all_pending=True):
+            for line in route_late(
+                RepoState(args.state_dir, args.repo),
+                resolve_flow(config, args.repo, args.state_dir),
+                all_pending=True,
+            ):
                 print(f"  - último chequeo: {line}")
         except (FlowError, HerdrError) as exc:
             print(f"  - último chequeo falló: {exc}", file=sys.stderr)
     if not args.keep_state:
         count, moved = reset_state(RepoState(args.state_dir, args.repo))
-        suffix = (f", ronda 0, {count} hallazgo(s) archivados en {moved}" if moved
-                  else ", ronda 0")
+        suffix = f", ronda 0, {count} hallazgo(s) archivados en {moved}" if moved else ", ronda 0"
     print(f"{args.repo}: {len(closed)} agente(s) cerrados{suffix}")
     return EXIT_OK
 
@@ -2073,7 +2779,9 @@ def build_parser() -> argparse.ArgumentParser:
     post.add_argument("repo")
     post.add_argument("role")
     post.add_argument("-m", "--message", help="finding body (default: stdin)")
-    post.add_argument("--diff", help="hash of the diff this finding is about (late-finding routing)")
+    post.add_argument(
+        "--diff", help="hash of the diff this finding is about (late-finding routing)"
+    )
     post.set_defaults(func=cmd_post)
 
     status = sub.add_parser("status", help="pending findings and round per flow key")
@@ -2093,30 +2801,46 @@ def build_parser() -> argparse.ArgumentParser:
     purge.add_argument("repo", nargs="?", help="flow key repo[@branch][#instance]")
     purge.add_argument("--all", action="store_true", help="every flow key, configured or on disk")
     purge.add_argument("--yes", action="store_true", help="confirm the permanent deletion")
-    purge.add_argument("--dry-run", action="store_true", help="list what would be deleted, delete nothing")
+    purge.add_argument(
+        "--dry-run", action="store_true", help="list what would be deleted, delete nothing"
+    )
     purge.set_defaults(func=cmd_purge)
 
     down = sub.add_parser("down", help="close this flow's agents, then reset its rounds")
     down.add_argument("repo", help="flow key repo[@branch][#instance], or a parent name")
     down.add_argument("--dry-run", action="store_true", help="print the plan, close nothing")
-    down.add_argument("--keep-state", action="store_true",
-                      help="close the panes but keep the round counter and the inbox")
+    down.add_argument(
+        "--keep-state",
+        action="store_true",
+        help="close the panes but keep the round counter and the inbox",
+    )
     down.set_defaults(func=cmd_down)
 
     arm = sub.add_parser("arm", help="materialise a repo or parent tab and start its agents")
-    arm.add_argument("name", help="flow key repo[@branch][#instance], or a parent name from flow.json")
+    arm.add_argument(
+        "name", help="flow key repo[@branch][#instance], or a parent name from flow.json"
+    )
     arm.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
-    arm.add_argument("--workspace-id", help="existing workspace (worktree): split instead of applying a recipe")
+    arm.add_argument(
+        "--workspace-id", help="existing workspace (worktree): split instead of applying a recipe"
+    )
     arm.add_argument("--cwd", help="worktree checkout path; required with --workspace-id")
-    arm.add_argument("--trust-repository", action="store_true",
-                     help="grant herdr Git trust while creating this flow's worktree "
-                          "(only for a repository you have verified)")
+    arm.add_argument(
+        "--trust-repository",
+        action="store_true",
+        help="grant herdr Git trust while creating this flow's worktree "
+        "(only for a repository you have verified)",
+    )
     arm.add_argument("--base", help="PR base branch (default: repo 'base_branch' or origin HEAD)")
-    arm.add_argument("--task-file", help="Markdown task the developer receives after the flow "
-                                         "contract, in its first turn")
-    arm.add_argument("--agent-suffix",
-                     help="name the agents <worker>-<suffix>/<gate>-<suffix> ([a-z0-9]+) "
-                          "instead of using the branch; persisted for every later command")
+    arm.add_argument(
+        "--task-file",
+        help="Markdown task the developer receives after the flow contract, in its first turn",
+    )
+    arm.add_argument(
+        "--agent-suffix",
+        help="name the agents <worker>-<suffix>/<gate>-<suffix> ([a-z0-9]+) "
+        "instead of using the branch; persisted for every later command",
+    )
     arm.set_defaults(func=cmd_arm)
 
     brief = sub.add_parser("brief", help="print a parent orchestrator role contract")
@@ -2130,6 +2854,14 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--serial", action="store_true", help="prompt gates one by one")
     review.set_defaults(func=cmd_review)
 
+    precheck = sub.add_parser(
+        "precheck", help="run the repo's deterministic pre-review checks on the diff"
+    )
+    precheck.add_argument("repo")
+    precheck.add_argument("--cwd", help="checkout to check (default: the flow's checkout)")
+    precheck.add_argument("--dry-run", action="store_true", help="list checks, run nothing")
+    precheck.set_defaults(func=cmd_precheck)
+
     verdict = sub.add_parser("verdict", help="a gate records pass/fail for one diff hash")
     verdict.add_argument("repo")
     verdict.add_argument("role")
@@ -2137,16 +2869,24 @@ def build_parser() -> argparse.ArgumentParser:
     group = verdict.add_mutually_exclusive_group(required=True)
     group.add_argument("--pass", dest="passed", action="store_true")
     group.add_argument("--fail", dest="passed", action="store_false")
-    verdict.add_argument("--tests-output", metavar="FILE",
-                         help="a test runner's output ('-' for stdin); a --pass of a gate "
-                              "whose profile says tests=required needs it")
+    verdict.add_argument(
+        "--tests-output",
+        metavar="FILE",
+        help="a test runner's output ('-' for stdin); a --pass of a gate "
+        "whose profile says tests=required needs it",
+    )
     verdict.set_defaults(func=cmd_verdict)
 
-    baseline = sub.add_parser("tests-baseline",
-                              help="record how many tests the base runs (from a runner's output)")
+    baseline = sub.add_parser(
+        "tests-baseline", help="record how many tests the base runs (from a runner's output)"
+    )
     baseline.add_argument("repo")
-    baseline.add_argument("--tests-output", metavar="FILE", required=True,
-                          help="the output of the suite run on the base ('-' for stdin)")
+    baseline.add_argument(
+        "--tests-output",
+        metavar="FILE",
+        required=True,
+        help="the output of the suite run on the base ('-' for stdin)",
+    )
     baseline.set_defaults(func=cmd_tests_baseline)
 
     gate = sub.add_parser("gate", help="pre-commit: 0 only if every gate passed this exact diff")
@@ -2159,7 +2899,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch.set_defaults(func=cmd_watch)
 
     accept = sub.add_parser(
-        "accept-delivery", help="confirm the PR the flow found as its delivery (e.g. one you merged)"
+        "accept-delivery",
+        help="confirm the PR the flow found as its delivery (e.g. one you merged)",
     )
     accept.add_argument("repo")
     accept.set_defaults(func=cmd_accept_delivery)

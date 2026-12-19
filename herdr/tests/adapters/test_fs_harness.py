@@ -75,6 +75,16 @@ def test_the_bundled_harness_ships_with_the_package() -> None:
     assert harness.id.name == "herdr"
 
 
+def test_the_bundled_harness_ships_an_invariants_template() -> None:
+    harness = load_builtin_harness()
+
+    template = harness.template("flow.invariants")
+    assert template.placeholders == frozenset()
+    rendered = harness.render("flow.invariants")
+    assert "@given" in rendered
+    assert "illegal transition" in rendered
+
+
 def test_selection_prefers_the_option_then_the_environment_then_the_bundle(
     tmp_path: Path,
 ) -> None:
