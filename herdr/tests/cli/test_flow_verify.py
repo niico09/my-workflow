@@ -318,15 +318,17 @@ def test_verify_failure_output_is_redacted_in_finding(tmp_path: Path) -> None:
     assert "***" in finding
 
 
-def test_summary_redacts_non_hint_environment_values(
+def test_summary_redacts_values_of_the_repo_env_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database_url = "db-user:pw@db.example/app"
     verify = verify_writing([f".herdr/verify/{database_url}/screenshot.png"])
     verify["feature_map"] = f"feature-{database_url}.md"
     box = sandbox_with_verify(tmp_path, verify)
-    box.env["DATABASE_URL"] = database_url
-    _repo, flow_dir, diff_hash = prepare_flow(box)
+    repo, flow_dir, diff_hash = prepare_flow(box)
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.write_text(exclude.read_text(encoding="utf-8") + ".env\n", encoding="utf-8")
+    (repo / ".env").write_text(f"DATABASE_URL={database_url}\n", encoding="utf-8")
 
     proc = box.run("precheck", "demo")
 
@@ -334,6 +336,39 @@ def test_summary_redacts_non_hint_environment_values(
     raw = (flow_dir / f"verify_summary.{diff_hash}.json").read_text(encoding="utf-8")
     assert database_url not in raw
     assert database_url not in delivery_prompt(box, diff_hash, monkeypatch)
+
+
+def test_ordinary_environment_values_are_not_masked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box = sandbox_with_verify(
+        tmp_path,
+        {
+            "cmd": [
+                sys.executable,
+                "-c",
+                "print('got less than 3 unless retried'); raise SystemExit(7)",
+            ]
+        },
+    )
+    box.env["TERM_PROGRAM"] = "herdr"
+    box.env["PAGER"] = "less"
+    _repo, flow_dir, diff_hash = prepare_flow(box)
+
+    proc = box.run("precheck", "demo")
+
+    assert proc.returncode == EXIT_GATE
+    finding = (flow_dir / "inbox" / f"precheck-{diff_hash}.md").read_text(encoding="utf-8")
+    assert "got less than 3 unless retried" in finding
+    assert "***" not in finding
+
+    verify_box = sandbox_with_verify(tmp_path / "ok", verify_writing([".herdr/verify/health.json"]))
+    verify_box.env["TERM_PROGRAM"] = "herdr"
+    _repo, verify_dir, verify_hash = prepare_flow(verify_box)
+    assert verify_box.run("precheck", "demo").returncode == EXIT_OK
+    assert read_summary(verify_dir, verify_hash)["artifacts"] == [".herdr/verify/health.json"]
+    monkeypatch.setenv("TERM_PROGRAM", "herdr")
+    assert "- `.herdr/verify/health.json`" in delivery_prompt(verify_box, verify_hash, monkeypatch)
 
 
 def test_mismatched_diff_hash_summary_is_ignored(

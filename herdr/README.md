@@ -153,7 +153,8 @@ runs against both) and adds:
   (`cmd`, `feature_map`, `artifacts_dir`, `timeout_s`, `mode`). Start with
   [the feature-map template](docs/templates/feature-map.md) and
   [the verify CLI guide](docs/templates/verify-cli.md). herdr-flow collects up to 50 sorted
-  artifact paths written during this run (older files are left alone and not listed), redacts secrets, stores a compact summary in the flow state, and appends a
+  artifact paths written during this run (older files are left alone and not listed), redacts secrets
+  (values of secret-named environment variables and of the repo's `.env`), stores a compact summary in the flow state, and appends a
   `Verification` section with outcomes and local artifact paths to the PR delivery prompt.
 - `herdr-orq traces [--flow KEY] [--exporter otlp|console] [--endpoint URL]` rebuilds one
   trace per flow from `events.jsonl` (a root `herdr.flow` span and one span per event, with

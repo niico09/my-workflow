@@ -135,7 +135,7 @@ from herdr_kit.harness.domain.harness import HarnessError
 
 # MAX_AGENT_NAME and slugify stay importable from here for callers of the legacy surface.
 from herdr_kit.shared.ports.herdr import HerdrClient, HerdrError, Pane, Worktree
-from herdr_kit.verification.domain.secrets import env_values, redact
+from herdr_kit.verification.domain.secrets import SECRET_KEY_HINTS, env_values, redact
 
 if TYPE_CHECKING:
     from herdr_kit.harness.domain.harness import Harness
@@ -831,12 +831,27 @@ def verify_config_for(config: dict, repo: dict) -> VerifyConfig | None:
     return parse_verify_config(entry) if isinstance(entry, dict) else None
 
 
-def _flow_secrets() -> frozenset[str]:
-    return env_values("\n".join(f"{key}={value}" for key, value in os.environ.items()))
+def _flow_secrets(cwd: str) -> frozenset[str]:
+    """Values to mask in flow output: environment variables whose name says secret
+    (``*TOKEN*``, ``*PASSWORD*``...) and every secret value of the repo's ``.env``.
+
+    The rest of the environment is not a secret source: ``TERM_PROGRAM=herdr`` or
+    ``PAGER=less`` would blank every ``.herdr/`` path and every ``unless``.
+    """
+    named = "\n".join(
+        f"{key}={value}"
+        for key, value in os.environ.items()
+        if any(hint in key.upper() for hint in SECRET_KEY_HINTS)
+    )
+    try:
+        dotenv = (Path(cwd) / ".env").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        dotenv = ""
+    return env_values(named) | env_values(dotenv)
 
 
-def _redact_flow_text(text: str) -> str:
-    return redact(text, _flow_secrets())
+def _redact_flow_text(text: str, cwd: str) -> str:
+    return redact(text, _flow_secrets(cwd))
 
 
 _ARTIFACT_CLOCK_SLACK_S = 1.0
@@ -844,9 +859,7 @@ _ARTIFACT_CLOCK_SLACK_S = 1.0
 mtimes come from a coarser clock than ``time.time()``."""
 
 
-def _collect_verify_artifacts(
-    cwd: str, verify_cfg: VerifyConfig, since: float
-) -> tuple[str, ...]:
+def _collect_verify_artifacts(cwd: str, verify_cfg: VerifyConfig, since: float) -> tuple[str, ...]:
     """Files under the artifacts dir written since ``since`` (a ``time.time()`` value).
 
     Older files are left alone but not listed: they are evidence of an earlier run or
@@ -885,7 +898,7 @@ def _write_verify_summary(
         elif result in outcome.warnings:
             prefix = "warn"
         else:
-            checks.append((_redact_flow_text(result.check.name), "ok"))
+            checks.append((_redact_flow_text(result.check.name, cwd), "ok"))
             continue
         if result.timed_out:
             detail = f"timed out after {result.check.timeout_s:g}s"
@@ -894,15 +907,19 @@ def _write_verify_summary(
         else:
             detail = f"exit code {result.exit_code}"
         checks.append(
-            (_redact_flow_text(result.check.name), _redact_flow_text(f"{prefix} ({detail})"))
+            (
+                _redact_flow_text(result.check.name, cwd),
+                _redact_flow_text(f"{prefix} ({detail})", cwd),
+            )
         )
     payload = {
-        "diff_hash": _redact_flow_text(diff_hash),
+        "diff_hash": _redact_flow_text(diff_hash, cwd),
         "checks": [[name, status] for name, status in checks],
         "artifacts": [
-            _redact_flow_text(path) for path in _collect_verify_artifacts(cwd, verify_cfg, since)
+            _redact_flow_text(path, cwd)
+            for path in _collect_verify_artifacts(cwd, verify_cfg, since)
         ],
-        "feature_map": _redact_flow_text(verify_cfg.feature_map),
+        "feature_map": _redact_flow_text(verify_cfg.feature_map, cwd),
     }
     state.root.mkdir(parents=True, exist_ok=True)
     write_atomic(
@@ -984,15 +1001,13 @@ def _record_precheck(
         state.ensure()
         warning_text = _format_precheck_warnings(diff_hash, outcome)
         if verify_cfg is not None:
-            warning_text = _redact_flow_text(warning_text)
-        (state.inbox / f"warn-precheck-{diff_hash}.md").write_text(
-            warning_text, encoding="utf-8"
-        )
+            warning_text = _redact_flow_text(warning_text, cwd)
+        (state.inbox / f"warn-precheck-{diff_hash}.md").write_text(warning_text, encoding="utf-8")
     if not outcome.passed:
         state.ensure()
         finding_text = format_precheck_finding(diff_hash, outcome)
         if verify_cfg is not None:
-            finding_text = _redact_flow_text(finding_text)
+            finding_text = _redact_flow_text(finding_text, cwd)
         (state.inbox / f"precheck-{diff_hash}.md").write_text(finding_text, encoding="utf-8")
     return outcome
 
@@ -1593,7 +1608,7 @@ def delivery_prompt(
     return (
         prompt.rstrip("\n")
         + "\n\n"
-        + format_verification_section(summary, redact_fn=_redact_flow_text)
+        + format_verification_section(summary, redact_fn=lambda text: _redact_flow_text(text, cwd))
     )
 
 
