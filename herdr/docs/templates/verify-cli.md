@@ -24,7 +24,9 @@ Declare the command in the repository's `flow.json` entry:
 ```
 
 `feature_map` and `artifacts_dir` are repository-relative paths. `mode` is `required` or
-`warn`; `timeout_s` bounds the command. Copy `feature-map.md` as the starting point for the
+`warn`; `timeout_s` bounds the command, and on timeout its whole process group (browsers,
+dev servers it started) is killed. Only files written during the run are listed as its
+artifacts; older ones in `artifacts_dir` are kept but never reported for a new diff. Copy `feature-map.md` as the starting point for the
 feature map.
 
 ## Minimal real-API example

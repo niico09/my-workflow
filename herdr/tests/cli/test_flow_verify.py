@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -54,6 +56,21 @@ def passing_verify() -> dict[str, Any]:
     return {"cmd": [sys.executable, "-c", "print('runtime verification')"]}
 
 
+def verify_writing(files: list[str], links: dict[str, str] | None = None) -> dict[str, Any]:
+    """A verify command that writes ``files`` (and ``link -> target`` symlinks) under its cwd,
+    the way a real run leaves its artifacts."""
+    script = (
+        "import pathlib, sys\n"
+        f"for name in {files!r}:\n"
+        "    path = pathlib.Path(name)\n"
+        "    path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    path.write_text(f'artifact {name}\\n')\n"
+        f"for link, target in {(links or {})!r}.items():\n"
+        "    pathlib.Path(link).symlink_to(target)\n"
+    )
+    return {"cmd": [sys.executable, "-c", script]}
+
+
 def prepare_flow(box: Sandbox) -> tuple[Path, Path, str]:
     repo = box.git_repo()
     exclude = repo / ".git" / "info" / "exclude"
@@ -86,25 +103,18 @@ def delivery_prompt(
 def test_precheck_runs_verify_after_existing_checks_and_collects_capped_artifacts(
     tmp_path: Path,
 ) -> None:
-    box = sandbox_with_verify(
-        tmp_path,
-        passing_verify(),
-        pre_review_checks=[{"name": "lint", "cmd": [sys.executable, "-c", "print('lint ok')"]}],
-    )
-    repo, flow_dir, diff_hash = prepare_flow(box)
-    artifacts = repo / ".herdr" / "verify"
-    for index in range(52):
-        path = artifacts / ("nested" if index % 2 else "root") / f"{index:02}.log"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"artifact {index}\n", encoding="utf-8")
     outside = tmp_path / "outside.log"
     outside.write_text("not an artifact\n", encoding="utf-8")
-    (artifacts / "outside-link.log").symlink_to(outside)
-    expected = sorted(
-        path.relative_to(repo).as_posix()
-        for path in artifacts.rglob("*")
-        if path.is_file() and not path.is_symlink()
-    )[:50]
+    written = [
+        f".herdr/verify/{'nested' if index % 2 else 'root'}/{index:02}.log" for index in range(52)
+    ]
+    box = sandbox_with_verify(
+        tmp_path,
+        verify_writing(written, {".herdr/verify/outside-link.log": str(outside)}),
+        pre_review_checks=[{"name": "lint", "cmd": [sys.executable, "-c", "print('lint ok')"]}],
+    )
+    _repo, flow_dir, diff_hash = prepare_flow(box)
+    expected = sorted(written)[:50]
 
     proc = box.run("precheck", "demo")
 
@@ -145,14 +155,11 @@ def test_failed_verify_blocks_and_persists_its_status(tmp_path: Path, command: s
 def test_summary_and_delivery_prompt_redact_environment_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    verify = passing_verify()
+    verify = verify_writing([f".herdr/verify/{SENSITIVE_VALUE}/screenshot.png"])
     verify["feature_map"] = f"feature-{SENSITIVE_VALUE}.md"
     box = sandbox_with_verify(tmp_path, verify)
     box.env["API_TOKEN"] = SENSITIVE_VALUE
-    repo, flow_dir, diff_hash = prepare_flow(box)
-    artifact = repo / ".herdr" / "verify" / SENSITIVE_VALUE / "screenshot.png"
-    artifact.parent.mkdir(parents=True)
-    artifact.write_bytes(b"png")
+    _repo, flow_dir, diff_hash = prepare_flow(box)
 
     proc = box.run("precheck", "demo")
 
@@ -315,14 +322,11 @@ def test_summary_redacts_non_hint_environment_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database_url = "db-user:pw@db.example/app"
-    verify = passing_verify()
+    verify = verify_writing([f".herdr/verify/{database_url}/screenshot.png"])
     verify["feature_map"] = f"feature-{database_url}.md"
     box = sandbox_with_verify(tmp_path, verify)
     box.env["DATABASE_URL"] = database_url
-    repo, flow_dir, diff_hash = prepare_flow(box)
-    artifact = repo / ".herdr" / "verify" / database_url / "screenshot.png"
-    artifact.parent.mkdir(parents=True)
-    artifact.write_bytes(b"png")
+    _repo, flow_dir, diff_hash = prepare_flow(box)
 
     proc = box.run("precheck", "demo")
 
@@ -350,3 +354,25 @@ def test_mismatched_diff_hash_summary_is_ignored(
     )
 
     assert "## Verification" not in delivery_prompt(box, diff_hash, monkeypatch)
+
+
+def test_summary_lists_only_artifacts_this_verify_run_wrote(tmp_path: Path) -> None:
+    write_health = (
+        "import pathlib\n"
+        "path = pathlib.Path('.herdr/verify/health.json')\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "path.write_text('{}')\n"
+    )
+    box = sandbox_with_verify(tmp_path, {"cmd": [sys.executable, "-c", write_health]})
+    repo, flow_dir, diff_hash = prepare_flow(box)
+    stale = repo / ".herdr" / "verify" / "login-fail.png"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"png")
+    an_hour_ago = time.time() - 3600
+    os.utime(stale, (an_hour_ago, an_hour_ago))
+
+    proc = box.run("precheck", "demo")
+
+    assert proc.returncode == EXIT_OK, proc.stderr
+    assert read_summary(flow_dir, diff_hash)["artifacts"] == [".herdr/verify/health.json"]
+    assert stale.exists()

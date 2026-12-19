@@ -151,3 +151,21 @@ def test_min_must_be_at_least_one(tmp_path: Path) -> None:
         main(["drain-patterns", "--flow-state-dir", str(tmp_path), "--min", "0"])
 
     assert excinfo.value.code != 0
+
+
+def test_findings_archived_by_reset_and_late_issues_are_mined(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "flow"
+    write_finding(
+        state, "flow-a", "reset-20261219T101500", "review-1.md", "major: Missing type annotation"
+    )
+    write_finding(state, "flow-a", "issues", "qa-1.md", "major: Missing type annotation on x")
+    write_finding(state, "flow-a", "r3", "review-2.md", "major: Missing type annotation on y")
+
+    code = main(["drain-patterns", "--flow-state-dir", str(state)])
+
+    out = capsys.readouterr().out
+    assert code == EXIT_OK
+    assert "3 finding(s) in all flows" in out
+    assert "3x  [typing] typing" in out

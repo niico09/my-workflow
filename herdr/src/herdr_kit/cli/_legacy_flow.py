@@ -62,6 +62,7 @@ Requires: herdr running, python3 (stdlib only).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -69,10 +70,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
@@ -763,37 +766,47 @@ def _candidate_change(cwd: str) -> Change | None:
 def run_pre_review_checks(
     checks: tuple[PreReviewCheck, ...], cwd: str
 ) -> tuple[CheckRunResult, ...]:
-    """Run the configured commands without a shell, capturing combined output."""
+    """Run the configured commands without a shell, capturing combined output.
+
+    Each command runs in its own session, so a timeout kills its whole process group:
+    a dev server or browser it started must not outlive the check and hold its ports.
+    """
     results: list[CheckRunResult] = []
     for check in checks:
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 list(check.cmd),
                 cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=check.timeout_s,
-                check=False,
-            )
-            output = proc.stdout or ""
-            executed = executed_count(output) if check.kind == "tests" else None
-            results.append(CheckRunResult(check, proc.returncode, output, executed_tests=executed))
-        except subprocess.TimeoutExpired as exc:
-            raw: object = exc.stdout
-            if isinstance(raw, bytes):
-                output = raw.decode("utf-8", errors="replace")
-            elif isinstance(raw, str):
-                output = raw
-            else:
-                output = ""
-            executed = executed_count(output) if check.kind == "tests" else None
-            results.append(
-                CheckRunResult(check, None, output, timed_out=True, executed_tests=executed)
+                errors="replace",
+                start_new_session=True,
             )
         except OSError as exc:
             results.append(CheckRunResult(check, None, f"failed to start command: {exc}"))
+            continue
+        try:
+            output, _ = proc.communicate(timeout=check.timeout_s)
+            exit_code: int | None = proc.returncode
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            output, _ = proc.communicate()
+            exit_code = None
+            timed_out = True
+        output = output or ""
+        executed = executed_count(output) if check.kind == "tests" else None
+        results.append(
+            CheckRunResult(check, exit_code, output, timed_out=timed_out, executed_tests=executed)
+        )
     return tuple(results)
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """SIGKILL the session ``proc`` leads; once all its members die the pipe closes."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def pre_review_checks_for(config: dict, repo: dict) -> tuple[PreReviewCheck, ...]:
@@ -826,7 +839,19 @@ def _redact_flow_text(text: str) -> str:
     return redact(text, _flow_secrets())
 
 
-def _collect_verify_artifacts(cwd: str, verify_cfg: VerifyConfig) -> tuple[str, ...]:
+_ARTIFACT_CLOCK_SLACK_S = 1.0
+"""How much older than the run start an artifact may look and still count as its own: file
+mtimes come from a coarser clock than ``time.time()``."""
+
+
+def _collect_verify_artifacts(
+    cwd: str, verify_cfg: VerifyConfig, since: float
+) -> tuple[str, ...]:
+    """Files under the artifacts dir written since ``since`` (a ``time.time()`` value).
+
+    Older files are left alone but not listed: they are evidence of an earlier run or
+    another diff, never of this one.
+    """
     base = Path(cwd)
     root = base / verify_cfg.artifacts_dir
     if not root.is_dir():
@@ -836,6 +861,8 @@ def _collect_verify_artifacts(cwd: str, verify_cfg: VerifyConfig) -> tuple[str, 
     for path in root.rglob("*"):
         try:
             if not path.is_file() or not path.resolve().is_relative_to(resolved_root):
+                continue
+            if path.stat().st_mtime < since - _ARTIFACT_CLOCK_SLACK_S:
                 continue
         except OSError:
             continue
@@ -849,6 +876,7 @@ def _write_verify_summary(
     state: "RepoState",
     outcome: PrecheckOutcome,
     verify_cfg: VerifyConfig,
+    since: float,
 ) -> None:
     checks: list[tuple[str, str]] = []
     for result in outcome.results:
@@ -872,7 +900,7 @@ def _write_verify_summary(
         "diff_hash": _redact_flow_text(diff_hash),
         "checks": [[name, status] for name, status in checks],
         "artifacts": [
-            _redact_flow_text(path) for path in _collect_verify_artifacts(cwd, verify_cfg)
+            _redact_flow_text(path) for path in _collect_verify_artifacts(cwd, verify_cfg, since)
         ],
         "feature_map": _redact_flow_text(verify_cfg.feature_map),
     }
@@ -908,8 +936,30 @@ def _format_precheck_warnings(diff_hash: str, outcome: PrecheckOutcome) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _apply_precheck(
-    checks: tuple[PreReviewCheck, ...],
+@dataclass(frozen=True, slots=True)
+class _PrecheckRun:
+    """A judged pre-review run, not yet journaled nor materialized."""
+
+    outcome: PrecheckOutcome
+    started_monotonic: float
+    started_wall: float
+
+
+def _run_prechecks(
+    checks: tuple[PreReviewCheck, ...], cwd: str, state: "RepoState"
+) -> _PrecheckRun:
+    """Run and judge the pre-review checks; nothing is written."""
+    started_monotonic = time.monotonic()
+    started_wall = time.time()
+    results = run_pre_review_checks(checks, cwd)
+    outcome = evaluate_prechecks(
+        results, change=_candidate_change(cwd), baseline=state.test_baseline()
+    )
+    return _PrecheckRun(outcome, started_monotonic, started_wall)
+
+
+def _record_precheck(
+    run: _PrecheckRun,
     cwd: str,
     diff_hash: str,
     state: "RepoState",
@@ -917,21 +967,19 @@ def _apply_precheck(
     current: int,
     verify_cfg: VerifyConfig | None = None,
 ) -> PrecheckOutcome:
-    """Run, judge, journal and materialize findings for the pre-review checks."""
-    started = time.monotonic()
-    results = run_pre_review_checks(checks, cwd)
-    outcome = evaluate_prechecks(
-        results, change=_candidate_change(cwd), baseline=state.test_baseline()
-    )
+    """Journal a judged run and materialize its summary, warnings and findings."""
+    outcome = run.outcome
     if verify_cfg is not None:
-        _write_verify_summary(cwd, diff_hash, state, outcome, verify_cfg)
+        _write_verify_summary(cwd, diff_hash, state, outcome, verify_cfg, run.started_wall)
     if not outcome.passed:
         event_result = "fail"
     elif outcome.warnings:
         event_result = "warn"
     else:
         event_result = "ok"
-    state.record_event("flow", "precheck", event_result, current, duration_ms=elapsed_ms(started))
+    state.record_event(
+        "flow", "precheck", event_result, current, duration_ms=elapsed_ms(run.started_monotonic)
+    )
     if outcome.warnings:
         state.ensure()
         warning_text = _format_precheck_warnings(diff_hash, outcome)
@@ -947,6 +995,20 @@ def _apply_precheck(
             finding_text = _redact_flow_text(finding_text)
         (state.inbox / f"precheck-{diff_hash}.md").write_text(finding_text, encoding="utf-8")
     return outcome
+
+
+def _apply_precheck(
+    checks: tuple[PreReviewCheck, ...],
+    cwd: str,
+    diff_hash: str,
+    state: "RepoState",
+    *,
+    current: int,
+    verify_cfg: VerifyConfig | None = None,
+) -> PrecheckOutcome:
+    """Run, judge, journal and materialize findings for the pre-review checks."""
+    run = _run_prechecks(checks, cwd, state)
+    return _record_precheck(run, cwd, diff_hash, state, current=current, verify_cfg=verify_cfg)
 
 
 def cmd_precheck(args: argparse.Namespace) -> int:
@@ -1861,8 +1923,13 @@ def run_cycle(
         config = load_config(config_path)
         checks = pre_review_checks_for(config, repo)
         if checks:
-            outcome = _apply_precheck(
-                checks,
+            run = _run_prechecks(checks, cwd, state)
+            # Like the gates below: a result on a tree that moved meanwhile is about no diff.
+            if candidate_hash(cwd, index_dir) != diff_hash:
+                log("el diff cambió durante el precheck: se descarta y se re-revisa")
+                return
+            outcome = _record_precheck(
+                run,
                 cwd,
                 diff_hash,
                 state,

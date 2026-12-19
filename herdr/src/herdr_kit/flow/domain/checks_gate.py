@@ -58,6 +58,12 @@ class PrecheckOutcome:
     results: tuple[CheckRunResult, ...]
     blocking_failures: tuple[CheckRunResult, ...]
     warnings: tuple[CheckRunResult, ...]
+    tests_reasons: tuple[tuple[CheckRunResult, str], ...] = ()
+    """Why the tests gate failed a ``tests`` check that exited 0, for each one it failed."""
+
+    def tests_reason(self, result: CheckRunResult) -> str | None:
+        """The tests-gate reason ``result`` failed for, or ``None`` when it did not."""
+        return next((reason for judged, reason in self.tests_reasons if judged is result), None)
 
 
 def parse_pre_review_checks(entry: Mapping[str, object]) -> tuple[PreReviewCheck, ...]:
@@ -146,12 +152,18 @@ def _parse_kind(item: Mapping[str, object], name: str, where: str) -> CheckKind:
     raise ConfigError(f"{where}: 'kind' must be 'generic' or 'tests'")
 
 
-def _failed(result: CheckRunResult, change: Change | None, baseline: int | None) -> bool:
-    if result.timed_out or result.exit_code != 0:
-        return True
-    if result.check.kind == "tests" and change is not None:
-        return not judge_tests(change, result.executed_tests, baseline).ok
-    return False
+def _tests_gate_reason(
+    result: CheckRunResult, change: Change | None, baseline: int | None
+) -> str | None:
+    """Why the tests gate fails a ``tests`` check that otherwise succeeded, else ``None``."""
+    if result.check.kind != "tests" or change is None:
+        return None
+    judged = judge_tests(change, result.executed_tests, baseline)
+    return None if judged.ok else judged.reason
+
+
+def _failed(result: CheckRunResult, tests_reason: str | None) -> bool:
+    return result.timed_out or result.exit_code != 0 or tests_reason is not None
 
 
 def evaluate_prechecks(
@@ -162,7 +174,14 @@ def evaluate_prechecks(
 ) -> PrecheckOutcome:
     """Judge the check results: required failures block, warn failures only advise."""
     ordered = tuple(results)
-    failing = [result for result in ordered if _failed(result, change, baseline)]
+    reasons = tuple(
+        (result, reason)
+        for result in ordered
+        if not result.timed_out and result.exit_code == 0
+        if (reason := _tests_gate_reason(result, change, baseline)) is not None
+    )
+    reason_of = {id(result): reason for result, reason in reasons}
+    failing = [result for result in ordered if _failed(result, reason_of.get(id(result)))]
     blocking = tuple(result for result in failing if result.check.mode == "required")
     warnings = tuple(result for result in failing if result.check.mode == "warn")
     return PrecheckOutcome(
@@ -170,6 +189,7 @@ def evaluate_prechecks(
         results=ordered,
         blocking_failures=blocking,
         warnings=warnings,
+        tests_reasons=reasons,
     )
 
 
@@ -208,6 +228,9 @@ def format_precheck_finding(
         lines.append(f"command: `{shlex.join(result.check.cmd)}`")
         if result.check.kind == "tests" and result.executed_tests is not None:
             lines.append(f"executed tests: {result.executed_tests}")
+        tests_reason = outcome.tests_reason(result)
+        if tests_reason is not None:
+            lines.append(f"tests gate: {tests_reason}")
         limit = max(0, max_tail_chars)
         tail = result.output[-limit:] if limit else ""
         if tail.strip():

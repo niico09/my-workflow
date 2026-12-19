@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 from support.sandbox import PACKAGE_COMMAND, Sandbox, default_config
@@ -18,6 +20,7 @@ from herdr_kit.adapters.fs_flow_state import FilesystemFlowState
 from herdr_kit.cli import _legacy_flow
 from herdr_kit.cli._legacy_flow import candidate_hash
 from herdr_kit.cli.exit_codes import EXIT_CAP, EXIT_GATE, EXIT_OK
+from herdr_kit.flow.domain.checks_gate import PreReviewCheck
 from herdr_kit.flow.domain.events import parse_log
 
 if TYPE_CHECKING:
@@ -73,6 +76,11 @@ def failing_check() -> dict[str, Any]:
     }
 
 
+def same_diff(*_args: Any, **_kwargs: Any) -> str:
+    """The tree did not move while the checks ran."""
+    return DIFF
+
+
 def test_run_cycle_bounces_required_precheck_without_waking_gates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -94,6 +102,7 @@ def test_run_cycle_bounces_required_precheck_without_waking_gates(
 
     monkeypatch.setattr(_legacy_flow, "prompt_gates", fake_prompt_gates)
     monkeypatch.setattr(_legacy_flow, "cmd_drain", fake_drain)
+    monkeypatch.setattr(_legacy_flow, "candidate_hash", same_diff)
     args = argparse.Namespace(
         config=str(config_path), state_dir=str(tmp_path / "state"), repo="demo"
     )
@@ -144,6 +153,7 @@ def test_run_cycle_precheck_cap_is_handled_like_a_failing_review(
 
     monkeypatch.setattr(_legacy_flow, "prompt_gates", fake_prompt_gates)
     monkeypatch.setattr(_legacy_flow, "cmd_drain", fake_drain)
+    monkeypatch.setattr(_legacy_flow, "candidate_hash", same_diff)
     args = argparse.Namespace(
         config=str(config_path), state_dir=str(tmp_path / "state"), repo="demo"
     )
@@ -310,3 +320,78 @@ def test_precheck_dry_run_lists_checks_without_running_them(tmp_path: Path) -> N
     assert proc.returncode == EXIT_OK
     assert "writes-marker" in proc.stdout
     assert not marker.exists()
+
+
+def test_a_timed_out_check_takes_its_child_processes_down_with_it(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    grandchild = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
+    )
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}])\n"
+        f"while not pathlib.Path({str(pid_file)!r}).exists(): time.sleep(0.05)\n"
+        "print('started', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    check = PreReviewCheck(name="e2e", cmd=(sys.executable, "-c", script), timeout_s=2.0)
+    started = time.monotonic()
+
+    (result,) = _legacy_flow.run_pre_review_checks((check,), str(tmp_path))
+
+    assert time.monotonic() - started < 10
+    assert result.timed_out
+    assert result.exit_code is None
+    assert "started" in result.output
+    assert not _alive(int(pid_file.read_text(encoding="utf-8")))
+
+
+def _alive(pid: int) -> bool:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_run_cycle_drops_a_precheck_failure_when_the_diff_changed_during_the_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = write_config(tmp_path, [failing_check()])
+    work = tmp_path / "work"
+    work.mkdir()
+    state = FilesystemFlowState(tmp_path / "state", "demo")
+    state.ensure()
+    gate_calls: list[object] = []
+    drains: list[argparse.Namespace] = []
+    logs: list[str] = []
+
+    def fake_prompt_gates(*args: object, **kwargs: object) -> list[tuple[str, str]]:
+        gate_calls.append((args, kwargs))
+        return []
+
+    def fake_drain(args: argparse.Namespace) -> int:
+        drains.append(args)
+        return EXIT_OK
+
+    def edited_meanwhile(*_args: Any, **_kwargs: Any) -> str:
+        return "0123456789abcdef"
+
+    monkeypatch.setattr(_legacy_flow, "prompt_gates", fake_prompt_gates)
+    monkeypatch.setattr(_legacy_flow, "cmd_drain", fake_drain)
+    monkeypatch.setattr(_legacy_flow, "candidate_hash", edited_meanwhile)
+    args = argparse.Namespace(
+        config=str(config_path), state_dir=str(tmp_path / "state"), repo="demo"
+    )
+
+    run_cycle(args, REPO, state, list(REPO["gates"]), {}, str(work), DIFF, logs.append, ignore)
+
+    assert gate_calls == []
+    assert drains == []
+    assert state.processed_hash() != DIFF
+    assert not (state.inbox / f"precheck-{DIFF}.md").exists()
+    assert any("el diff cambió durante el precheck" in line for line in logs)

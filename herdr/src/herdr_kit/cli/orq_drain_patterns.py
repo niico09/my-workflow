@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 from typing import TYPE_CHECKING
 
 from herdr_kit.cli.exit_codes import EXIT_OK
@@ -30,8 +29,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from herdr_kit.cli.orq_report import SubParsers
-
-_LEGACY_ROUND = re.compile(r"r\d+")
 
 
 def add_drain_patterns_parser(commands: SubParsers) -> None:
@@ -132,16 +129,14 @@ def _flow_dirs(root: Path, flow: str | None) -> list[Path]:
 
 
 def _round_dirs(archive: Path) -> list[Path]:
+    """Every archived batch: rounds (``round-N``, ``rN``), resets (``reset-<stamp>``) and
+    late issues (``issues``). Reset and late findings are often the unresolved ones."""
     try:
         entries = list(archive.iterdir())
     except OSError:
         return []
-    rounds = [
-        path
-        for path in entries
-        if path.is_dir() and (path.name.startswith("round-") or _LEGACY_ROUND.fullmatch(path.name))
-    ]
-    return sorted(rounds, key=lambda path: path.name)
+    batches = [path for path in entries if path.is_dir() and not path.name.startswith(".")]
+    return sorted(batches, key=lambda path: path.name)
 
 
 def _read_markdown(flow: str, round_name: str, paths: Iterable[Path]) -> list[ArchivedFinding]:

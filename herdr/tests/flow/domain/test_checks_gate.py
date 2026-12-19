@@ -220,3 +220,28 @@ def test_finding_lists_warnings_too() -> None:
 
     assert "format (warn) - exit code 1" in text
     assert "would reformat foo.py" in text
+
+
+def test_finding_explains_why_a_tests_check_that_exited_zero_failed() -> None:
+    tests = check("tests", kind="tests")
+    unreadable = CheckRunResult(tests, 0, "all green\n", executed_tests=None)
+    too_few = CheckRunResult(tests, 0, "11 passed in 1s\n", executed_tests=11)
+
+    unreadable_text = format_precheck_finding(
+        "abc123", evaluate_prechecks([unreadable], change=CODE)
+    )
+    too_few_text = format_precheck_finding(
+        "abc123", evaluate_prechecks([too_few], change=CODE, baseline=12)
+    )
+
+    assert "tests (required) - exit code 0" in unreadable_text
+    assert "tests gate: no hay salida de tests, o no se pudo leer su resumen" in unreadable_text
+    assert "tests gate: se ejecutaron 11 tests y la base ejecuta 12" in too_few_text
+
+
+def test_a_plain_exit_code_failure_carries_no_tests_gate_reason() -> None:
+    text = format_precheck_finding(
+        "abc123", evaluate_prechecks([CheckRunResult(check(), 1, "boom\n")], change=CODE)
+    )
+
+    assert "tests gate:" not in text
