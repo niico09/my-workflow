@@ -88,6 +88,10 @@ from herdr_kit.cli.exit_codes import (
     EXIT_USAGE,
     EXIT_VERIFY_FAILED,
 )
+from herdr_kit.cli.orq_drain_patterns import (
+    add_drain_patterns_parser,
+    run_drain_patterns,
+)
 from herdr_kit.cli.orq_evals import add_eval_parser, add_label_parser, run_eval, run_label
 from herdr_kit.cli.orq_failures import add_failures_parser, run_failures
 from herdr_kit.cli.orq_gate import add_gate_parser, run_gate
@@ -340,6 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_report_parser(commands)
     add_failures_parser(commands)
+    add_drain_patterns_parser(commands)
     add_gate_parser(commands)
     add_propose_parser(commands)
     add_traces_parser(commands)
@@ -833,6 +838,7 @@ _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "down": _down,
     "report": _report,
     "failures": lambda command: run_failures(command.store, command.args),
+    "drain-patterns": lambda command: run_drain_patterns(command.args),
     "gate": lambda command: run_gate(command.store, command.args),
     "propose": _propose,
     "traces": lambda command: run_traces(command.args),

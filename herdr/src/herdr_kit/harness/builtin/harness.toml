@@ -94,6 +94,10 @@ placeholders = []
 file = "flow/findings_approved.md"
 placeholders = []
 
+[templates."flow.invariants"]
+file = "flow/invariants.md"
+placeholders = []
+
 [templates."flow.developer_contract"]
 file = "flow/developer_contract.md"
 placeholders = ["flow_key"]
