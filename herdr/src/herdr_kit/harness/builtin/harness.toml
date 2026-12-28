@@ -102,6 +102,18 @@ placeholders = []
 file = "flow/developer_contract.md"
 placeholders = ["flow_key"]
 
+[templates."flow.pr_review_guide"]
+file = "flow/pr_review_guide.md"
+placeholders = ["notes_block"]
+
+[templates."flow.developer_notes"]
+file = "flow/developer_notes.md"
+placeholders = ["notes_path"]
+
+[templates."flow.gate_notes"]
+file = "flow/gate_notes.md"
+placeholders = ["notes_path", "notes"]
+
 [templates."flow.gate_brief"]
 file = "flow/gate_brief.md"
 placeholders = ["repo", "role", "round", "tag", "focus", "skills_block", "where"]

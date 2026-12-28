@@ -115,7 +115,8 @@ from herdr_kit.flow.domain.delivery import (
 )
 from herdr_kit.flow.domain.errors import AgentSuffixInUseError, AlreadyArmedError, FlowError
 from herdr_kit.flow.domain.flow_key import MAX_AGENT_NAME, FlowKey, resolve_agents, slugify  # noqa: F401
-from herdr_kit.flow.domain.impossible import CapReport, render_impossible
+from herdr_kit.flow.domain.implementation_notes import read_implementation_notes
+from herdr_kit.flow.domain.impossible import CapReport, mask_secrets, render_impossible
 from herdr_kit.flow.domain.spec_check import format_criteria, parse_acceptance_criteria
 from herdr_kit.flow.domain.tests_gate import (
     MAX_OUTPUT_CHARS,
@@ -256,6 +257,23 @@ def developer_contract(key: str) -> str:
     return _harness().render("flow.developer_contract", flow_key=key)
 
 
+def _with_notes_instruction(message: str, state: RepoState) -> str:
+    """Tell the developer where to log departures from the task (flow state, not the repo)."""
+    note = _harness().render(
+        "flow.developer_notes", notes_path=str(state.implementation_notes_file)
+    )
+    return message.rstrip("\n") + "\n\n" + note.rstrip("\n")
+
+
+def _implementation_notes(state: RepoState, cwd: str | None) -> str | None:
+    """The flow's notes, masked like other flow output, or None when absent or blank."""
+    text = read_implementation_notes(state.implementation_notes_file)
+    if text is None:
+        return None
+    text = mask_secrets(text)
+    return _redact_flow_text(text, cwd) if cwd else text
+
+
 def build_brief(
     repo: dict,
     role: str,
@@ -297,7 +315,22 @@ def build_brief(
         brief = _with_spec_check(brief, repo, role, state, diff_hash or "-")
     if state is not None and diff_hash:
         brief = _with_verify_evidence(brief, state, diff_hash)
+    if state is not None:
+        brief = _with_implementation_notes(brief, state, cwd)
     return brief
+
+
+def _with_implementation_notes(brief: str, state: RepoState, cwd: str | None) -> str:
+    """Append the developer's implementation notes when the log exists and is not empty."""
+    notes = _implementation_notes(state, cwd)
+    if notes is None:
+        return brief
+    section = _harness().render(
+        "flow.gate_notes",
+        notes_path=str(state.implementation_notes_file),
+        notes=notes,
+    )
+    return brief.rstrip("\n") + "\n\n" + section.rstrip("\n") + "\n"
 
 
 def _with_verify_evidence(brief: str, state: RepoState, diff_hash: str) -> str:
@@ -518,6 +551,7 @@ def reset_state(state: RepoState) -> tuple[int, Path | None]:
     state.clear_delivery_issue()
     state.delivery_accepted_file.unlink(missing_ok=True)
     state.clear_test_baseline()
+    state.implementation_notes_file.unlink(missing_ok=True)
     return len(files), moved
 
 
@@ -1699,6 +1733,7 @@ def delivery_prompt(
             branch=branch,
             pr_step=pr_step,
         )
+    prompt = prompt.rstrip("\n") + "\n\n" + _pr_review_guide(state, cwd)
     summary = _read_verify_summary(state, diff_hash)
     if summary is None:
         return prompt
@@ -1707,6 +1742,19 @@ def delivery_prompt(
         + "\n\n"
         + format_verification_section(summary, redact_fn=lambda text: _redact_flow_text(text, cwd))
     )
+
+
+def _pr_review_guide(state: RepoState, cwd: str) -> str:
+    """The human-review block the developer puts in the PR body, with the notes if any."""
+    notes = _implementation_notes(state, cwd)
+    notes_block = ""
+    if notes is not None:
+        notes_block = (
+            "\nLas notas de implementación registradas en "
+            f"{state.implementation_notes_file} son estas; pasalas a "
+            "'Decisions & departures':\n\n" + notes + "\n"
+        )
+    return _harness().render("flow.pr_review_guide", notes_block=notes_block).rstrip("\n") + "\n"
 
 
 def delivery_issue_for(
@@ -1809,6 +1857,7 @@ def record_flow(
     state.ensure()
     state.cwd_file.write_text(cwd + "\n", encoding="utf-8")
     state.contract_file.unlink(missing_ok=True)
+    state.implementation_notes_file.unlink(missing_ok=True)
     state.save_task(task)
     branch = git_out(cwd, "rev-parse", "--abbrev-ref", "HEAD")
     if branch:
@@ -1925,7 +1974,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             check_awaited_delivery(config, repo, state, log)
         first = onboarding.claim_first_message(developer_contract(args.repo))
         if first is not None:
-            tell_worker(first)
+            tell_worker(_with_notes_instruction(first, state))
             continue
         try:
             cwd = flow_cwd(state, repo)

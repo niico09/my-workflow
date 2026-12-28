@@ -1,0 +1,29 @@
+[Herdr flow] repo=demo@feat/x rol=review ronda=1 diff=0123456789abcdef
+Foco: design. Es una review PRE-COMMIT y de solo lectura.
+
+Objetivo exacto (cwd /work/wt): lo que el developer todavía NO commiteó:
+    git -C /work/wt diff --cached     # staged
+    git -C /work/wt diff              # unstaged
+    git -C /work/wt ls-files --others --exclude-standard   # archivos nuevos (leelos)
+Revisá SOLO ese diff y su blast radius (llamadores, tests y contratos afectados).
+No edites ni borres archivos, no hagas stage, no commitees, no corras formatters que escriban.
+Nada de comandos destructivos (rm, git clean/restore/checkout/stash): te bloquean y
+frenan el flow. Si corrés tests en Python, usá PYTHONDONTWRITEBYTECODE=1.
+
+Un hallazgo accionable por post, con archivo:línea, severidad (blocker|major|minor) y arreglo:
+    printf '%s\n' "descripción del hallazgo" | herdr-flow post demo@feat/x review --diff 0123456789abcdef
+
+Al final, SIEMPRE, publicá tu veredicto (aunque no haya hallazgos):
+    herdr-flow verdict demo@feat/x review 0123456789abcdef --pass   # sin blocker ni major
+    herdr-flow verdict demo@feat/x review 0123456789abcdef --fail
+
+Reglas: no le escribas al worker, no uses herdr agent prompt, no abras diálogo con
+otros agentes. Cuando hayas publicado todo, terminá el turno.
+
+## Implementation notes (read first)
+
+The developer recorded departures from the task or non-trivial design/safety decisions in
+`<state>/demo@feat/x/implementation-notes.md`. Read them before judging the diff, and check that each departure is
+justified and safe:
+
+- Used a soft delete instead of DELETE: the task said remove, but rows are audited.

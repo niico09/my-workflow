@@ -157,5 +157,10 @@ def test_the_watcher_sends_the_contract_and_the_task_once(
         if task is None
         else f"[Herdr flow] {contract}\n\n=== task ===\n{task.strip()}"
     )
-    assert herdr.prompts == [("demo-dev", expected)]
+    notes = "Notas de implementación: si durante la implementación tenés que apartarte de la task"
+    assert len(herdr.prompts) == 1
+    agent, message = herdr.prompts[0]
+    assert agent == "demo-dev"
+    assert message.startswith(expected + "\n\n" + notes)
+    assert str(state / "implementation-notes.md") in message
     assert (state / "contract_sent").exists()

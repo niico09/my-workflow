@@ -158,6 +158,27 @@ runs against both) and adds:
   unmet and unverifiable criteria, and a `--pass` with `N` above 0 is stored as a `fail`
   with a blocker finding `<role>-spec-<diff>.md`. Flows armed without a task file, tasks
   without acceptance criteria, and gates without the key are unchanged.
+- PR review guide: the delivery prompt (single or stacked PRs) ends with a block asking
+  the developer to add a `## Before you read the diff` section to each PR body, after the
+  summary and before `Review herdr-flow`: `Hardest to undo if wrong` (irreversible or
+  high-blast-radius changes such as migrations, auth, data deletion, billing or public
+  contracts, or `None`), `What was checked` (concrete commands and checks), `Not checked`
+  (gaps and unverified assumptions) and `Decisions & departures`. When
+  `implementation-notes.md` exists and is not empty, the block includes its path and
+  content (capped and masked like the gate section) so the developer folds the recorded
+  departures into `Decisions & departures`. The frozen legacy script does not send this
+  block; the characterization suite drops it before comparing the package with the legacy
+  golden.
+- Implementation notes: the developer's first message (the flow contract, with the task
+  when armed with `--task-file`) ends with an instruction to log departures. If it must
+  depart from the task or makes a non-trivial design or safety decision, it takes the
+  safer option, appends a short note (what changed and why) to
+  `<state>/<key>/implementation-notes.md` and keeps going; with no departures it does not
+  create the file. The log lives in the flow state, never in the client repo. When it
+  exists and is not empty, every gate brief (`qa` and `review`) ends with an
+  `Implementation notes (read first)` section with the path and the notes (capped at 4000
+  characters, secrets masked); otherwise the briefs are unchanged. `reset`, `down` and a
+  re-arm start a new task and delete the previous task's notes.
 - Optional `verify` on a repo entry runs a real UI/API verification command with the prechecks
   (`cmd`, `feature_map`, `artifacts_dir`, `timeout_s`, `mode`). Start with
   [the feature-map template](docs/templates/feature-map.md) and

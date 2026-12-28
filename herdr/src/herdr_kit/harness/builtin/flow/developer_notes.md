@@ -1,0 +1,1 @@
+Notas de implementación: si durante la implementación tenés que apartarte de la task o tomás una decisión de diseño o seguridad no trivial, elegí la opción más segura, agregá una nota corta (qué cambió y por qué) al final de `$notes_path` y seguí. Ese archivo está fuera del repo: no lo crees dentro del repo ni lo commitees. Si no hubo desvíos, no crees el archivo.

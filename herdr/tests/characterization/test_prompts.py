@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import pytest
 
@@ -89,6 +89,29 @@ def test_brief_unknown_parent(sandbox: Sandbox) -> None:
     assert "no parent 'nope' (have: acme)" in proc.stderr
 
 
+class Implementation(Protocol):
+    """The implementation under test, as tests/characterization/conftest.py describes it."""
+
+    name: str
+
+
+REVIEW_GUIDE_START = "\n\nBloque para la review humana:"
+
+
+def without_package_review_guide(text: str, implementation: Implementation) -> str:
+    """Drop the package-only human-review block appended to the delivery prompt.
+
+    Deliberate divergence: the package asks the developer to add a "Before you read the
+    diff" section to the PR body (pinned by tests/golden/prompts/flow_delivery_*.txt).
+    The frozen legacy script does not, so the shared golden keeps the legacy text.
+    """
+    if implementation.name != "package":
+        return text
+    head, marker, _rest = text.partition(REVIEW_GUIDE_START)
+    assert marker, "package delivery prompt lacks the human-review block"
+    return head
+
+
 # --------------------------------------------------------------------------- delivery_prompt
 
 
@@ -117,19 +140,25 @@ def delivery_setup(
 
 
 def test_delivery_prompt_opens_a_pr_with_commit_key(
-    inprocess: Sandbox, legacy: ModuleType, golden: Callable[[str, str], None]
+    inprocess: Sandbox,
+    legacy: ModuleType,
+    golden: Callable[[str, str], None],
+    implementation: Implementation,
 ) -> None:
     inprocess.respond("gh", ["pr", "view"], rc=1, stderr="no pull requests found")
     config, repo, state = delivery_setup(inprocess, legacy, prefix="acme", threshold=0, cwd=None)
 
     text = legacy.delivery_prompt(config, repo, state, "0123456789abcdef")
 
-    golden("delivery_new_pr.txt", text)
+    golden("delivery_new_pr.txt", without_package_review_guide(text, implementation))
     assert inprocess.calls("gh") == [["pr", "view", "acme-45-login", "--json", "url,state"]]
 
 
 def test_delivery_prompt_reuses_an_open_pr_and_infers_message_format(
-    inprocess: Sandbox, legacy: ModuleType, golden: Callable[[str, str], None]
+    inprocess: Sandbox,
+    legacy: ModuleType,
+    golden: Callable[[str, str], None],
+    implementation: Implementation,
 ) -> None:
     pr = {"url": "https://example.invalid/pr/45", "state": "OPEN"}
     inprocess.respond("gh", ["pr", "view"], stdout=json.dumps(pr))
@@ -137,7 +166,7 @@ def test_delivery_prompt_reuses_an_open_pr_and_infers_message_format(
 
     text = legacy.delivery_prompt(config, repo, state, "0123456789abcdef")
 
-    golden("delivery_open_pr.txt", text)
+    golden("delivery_open_pr.txt", without_package_review_guide(text, implementation))
     assert state.pr_file.read_text() == "https://example.invalid/pr/45\n"
 
 

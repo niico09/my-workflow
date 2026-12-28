@@ -68,6 +68,7 @@ class FilesystemFlowState:
         self.delivery_issue_file = self.root / "delivery_issue"
         self.delivery_accepted_file = self.root / "delivery_accepted"
         self.task_file = self.root / "task.md"
+        self.implementation_notes_file = self.root / "implementation-notes.md"
         self.agent_suffix_file = self.root / "agent_suffix"
 
     def record_event(  # noqa: PLR0913 (one keyword per optional metadata field)
