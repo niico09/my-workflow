@@ -72,6 +72,9 @@ Rules:
 - `touches` lists repo-relative paths or modules each task changes (`.` = whole repo).
 - Write each task `body` and `acceptance` in the same language as the owner's task;
   the body is the full brief a developer agent receives (context, steps, tests).
+- When `<parent_documents>` includes `design-principles.md` or `project-goals.md`, each
+  task must state in its `body` which project or subsystem goal it advances, and include
+  the corresponding empirical verification check in `acceptance`.
 
 Return only JSON matching this schema, no prose:
 {

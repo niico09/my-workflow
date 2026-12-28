@@ -182,7 +182,11 @@ runs against both) and adds:
 - Optional `verify` on a repo entry runs a real UI/API verification command with the prechecks
   (`cmd`, `feature_map`, `artifacts_dir`, `timeout_s`, `mode`). Start with
   [the feature-map template](docs/templates/feature-map.md) and
-  [the verify CLI guide](docs/templates/verify-cli.md). herdr-flow collects up to 50 sorted
+  [the verify CLI guide](docs/templates/verify-cli.md). For durable trade-offs and
+  measurable outcomes, see
+  [the design-principles template](docs/templates/design-principles.md) and
+  [the project-goals template](docs/templates/project-goals.md).
+  herdr-flow collects up to 50 sorted
   artifact paths written during this run (older files are left alone and not listed), redacts secrets
   (values of secret-named environment variables and of the repo's `.env`), stores a compact summary in the flow state, and appends a
   `Verification` section with outcomes and local artifact paths to the PR delivery prompt.
