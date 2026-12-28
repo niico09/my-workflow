@@ -29,10 +29,10 @@ def finding(
 
 def test_groups_by_category_and_sorts_by_count_then_key() -> None:
     findings = [
-        finding("Unused variable foo in bar.py:12", flow="flow-a", filename="review-1.md"),
-        finding("redundant comment: restates the code", flow="flow-b", filename="qa-1.md"),
-        finding("Unused variable foo in bar.py:99", flow="flow-b", filename="review-2.md"),
-        finding("Obvious comment adds no value", flow="flow-a", filename="review-3.md"),
+        finding("Unused variable foo in bar.py:12", flow="flow-a@one", filename="review-1.md"),
+        finding("redundant comment: restates the code", flow="flow-a@two", filename="qa-1.md"),
+        finding("Unused variable foo in bar.py:99", flow="flow-a@two", filename="review-2.md"),
+        finding("Obvious comment adds no value", flow="flow-a@one", filename="review-3.md"),
     ]
 
     report = mine_drain_patterns(findings)
@@ -45,11 +45,11 @@ def test_groups_by_category_and_sorts_by_count_then_key() -> None:
     ]
     redundant, other = report.patterns
     assert redundant.key == "redundant-comment"
-    assert redundant.flows == ("flow-a", "flow-b")
+    assert redundant.flows == ("flow-a@one", "flow-a@two")
     assert redundant.severities == ("major",)
     assert "comment" in redundant.sample
     assert other.key == "unused variable foo in bar py line"
-    assert other.flows == ("flow-a", "flow-b")
+    assert other.flows == ("flow-a@one", "flow-a@two")
 
 
 def test_threshold_drops_patterns_below_min_count() -> None:

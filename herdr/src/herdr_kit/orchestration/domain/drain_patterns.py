@@ -13,9 +13,11 @@ shape can leak into the report.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, cast
 
 from herdr_kit.flow.domain.impossible import mask_secrets
 
@@ -25,6 +27,22 @@ if TYPE_CHECKING:
 type SuggestionKind = Literal["lint", "types", "import-contract", "regression-test"]
 
 DEFAULT_MIN_COUNT = 2
+
+type RegistryStatus = Literal["promoted", "dismissed"]
+
+# Findings the flow itself writes (precheck failures, the tests guard, the spec check):
+# they are already deterministic checks, so mining them only adds noise.
+_FLOW_FINDING_FILE = re.compile(
+    r"^(?:warn-)?precheck-|(?:^|-)tests-[0-9a-f]{16}\.md$|^warn-untested-|-spec-[0-9a-f]{16}\.md$"
+)
+_FLOW_FINDING_TEXT = (
+    re.compile(r"deterministic pre-review checks failed", re.IGNORECASE),
+    re.compile(r"warning \(no bloquea\): el cambio toca c[oó]digo", re.IGNORECASE),
+    re.compile(r"no puede aprobar este diff sin tests", re.IGNORECASE),
+    re.compile(r"^\s*(?:blocker:\s*)?spec check:", re.IGNORECASE),
+)
+# A body that is only shell or template placeholders ("$1", "\${VAR}", "%s") says nothing.
+_PLACEHOLDER_ONLY = re.compile(r"^(?:\$\{?\w+\}?|%[sd]|\{\w*\}|[\s\-_.,:;*``])+$")
 
 _HEADER = re.compile(r"<!--\s*herdr-flow\s+role=(\S+)\s+diff=\S+\s*-->")
 _SEVERITY = re.compile(r"\b(blocker|major|minor)\b", re.IGNORECASE)
@@ -180,9 +198,29 @@ class PatternSuggestion:
         return {"kind": self.kind, "rule_hint": self.rule_hint, "rationale": self.rationale}
 
 
+def repo_of_flow(flow: str) -> str:
+    """The repo of a flow key: `repo@branch` belongs to `repo`."""
+    return flow.split("@", 1)[0] or flow
+
+
+def is_noise(finding: ArchivedFinding) -> bool:
+    """Whether a finding carries no review signal worth promoting.
+
+    Placeholder-only bodies (a shell `$1` captured by mistake) and the notices the flow
+    writes itself (precheck failures, the tests guard, the spec check) are noise.
+    """
+    name = finding.filename
+    if _FLOW_FINDING_FILE.search(name):
+        return True
+    text = _HEADER.sub("", finding.text).strip()
+    if not text or _PLACEHOLDER_ONLY.match(text):
+        return True
+    return any(pattern.search(text) for pattern in _FLOW_FINDING_TEXT)
+
+
 @dataclass(frozen=True, slots=True)
 class DrainPattern:
-    """One repeated finding pattern with its promotion suggestion."""
+    """One repeated finding pattern of one repo, with its promotion suggestion."""
 
     category: str
     key: str
@@ -191,14 +229,23 @@ class DrainPattern:
     severities: tuple[str, ...]
     sample: str
     suggestion: PatternSuggestion
+    repo: str = ""
 
     def __post_init__(self) -> None:
         masked = mask_secrets(self.sample)
         if masked != self.sample:
             object.__setattr__(self, "sample", masked)
 
+    @property
+    def pattern_id(self) -> str:
+        """Stable id of this repo's pattern, used by the promotion registry."""
+        digest = hashlib.sha256(f"{self.category}\0{self.key}".encode()).hexdigest()[:8]
+        return f"{self.repo}:{self.category}:{digest}"
+
     def to_document(self) -> dict[str, object]:
         return {
+            "id": self.pattern_id,
+            "repo": self.repo,
             "category": self.category,
             "key": self.key,
             "count": self.count,
@@ -216,17 +263,22 @@ class DrainPatternsReport:
     total_findings: int
     min_count: int
     patterns: tuple[DrainPattern, ...]
+    ignored_noise: int = 0
+    hidden_resolved: int = 0
 
     def to_document(self) -> dict[str, object]:
         return {
             "total_findings": self.total_findings,
             "min_count": self.min_count,
+            "ignored_noise": self.ignored_noise,
+            "hidden_resolved": self.hidden_resolved,
             "patterns": [pattern.to_document() for pattern in self.patterns],
         }
 
 
 @dataclass(slots=True)
 class _Group:
+    repo: str
     category: str
     key: str
     flows: set[str] = field(default_factory=set[str])
@@ -261,12 +313,14 @@ def mine_drain_patterns(
     if min_count < 1:
         msg = f"min_count must be at least 1, got {min_count}"
         raise ValueError(msg)
-    ordered = sorted(findings, key=_finding_sort_key)
-    groups: dict[tuple[str, str], _Group] = {}
+    everything = sorted(findings, key=_finding_sort_key)
+    ordered = [finding for finding in everything if not is_noise(finding)]
+    groups: dict[tuple[str, str, str], _Group] = {}
     for finding in ordered:
         text = mask_secrets(finding.text).strip()
         category, key = _classify(text)
-        group = groups.setdefault((category, key), _Group(category, key))
+        repo = repo_of_flow(mask_secrets(finding.flow))
+        group = groups.setdefault((repo, category, key), _Group(repo, category, key))
         if group.count == 0:
             group.sample = _sample(text)
         group.count += 1
@@ -274,6 +328,7 @@ def mine_drain_patterns(
         group.severities.add(_severity_of(finding.severity))
     patterns = [
         DrainPattern(
+            repo=group.repo,
             category=group.category,
             key=mask_secrets(group.key),
             count=group.count,
@@ -285,12 +340,69 @@ def mine_drain_patterns(
         for group in groups.values()
         if group.count >= min_count
     ]
-    patterns.sort(key=lambda pattern: (-pattern.count, pattern.key, pattern.category))
+    patterns.sort(key=lambda pattern: (pattern.repo, -pattern.count, pattern.key, pattern.category))
     return DrainPatternsReport(
         total_findings=len(ordered),
         min_count=min_count,
         patterns=tuple(patterns),
+        ignored_noise=len(everything) - len(ordered),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryEntry:
+    """A pattern marked promoted (with the rule or test it became) or dismissed."""
+
+    status: RegistryStatus
+    target: str | None = None
+
+
+type Registry = dict[str, RegistryEntry]
+
+
+def parse_registry(text: str) -> Registry:
+    """Read the registry document; unreadable or malformed entries are ignored."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    entries: object = (
+        cast("dict[str, object]", data).get("patterns") if isinstance(data, dict) else None
+    )
+    if not isinstance(entries, dict):
+        return {}
+    registry: Registry = {}
+    for pattern_id, raw_entry in cast("dict[object, object]", entries).items():
+        if not isinstance(pattern_id, str) or not isinstance(raw_entry, dict):
+            continue
+        entry = cast("dict[str, object]", raw_entry)
+        status = entry.get("status")
+        target = entry.get("target")
+        kept_target = target if isinstance(target, str) else None
+        if status == "promoted":
+            registry[pattern_id] = RegistryEntry(status="promoted", target=kept_target)
+        elif status == "dismissed":
+            registry[pattern_id] = RegistryEntry(status="dismissed", target=kept_target)
+    return registry
+
+
+def render_registry(registry: Registry) -> str:
+    """The registry document, sorted by pattern id."""
+    patterns = {
+        pattern_id: {"status": entry.status, **({"target": entry.target} if entry.target else {})}
+        for pattern_id, entry in sorted(registry.items())
+    }
+    return json.dumps({"version": 1, "patterns": patterns}, indent=1, ensure_ascii=False) + "\n"
+
+
+def hide_resolved(
+    report: DrainPatternsReport, registry: Registry, *, include_resolved: bool = False
+) -> DrainPatternsReport:
+    """Drop patterns the registry marks promoted or dismissed, unless asked to keep them."""
+    if include_resolved:
+        return report
+    kept = tuple(pattern for pattern in report.patterns if pattern.pattern_id not in registry)
+    return replace(report, patterns=kept, hidden_resolved=len(report.patterns) - len(kept))
 
 
 def _finding_sort_key(finding: ArchivedFinding) -> tuple[str, str, str, str]:

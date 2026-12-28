@@ -106,6 +106,14 @@ placeholders = ["flow_key"]
 file = "flow/gate_brief.md"
 placeholders = ["repo", "role", "round", "tag", "focus", "skills_block", "where"]
 
+[templates."flow.gate_verify"]
+file = "flow/gate_verify.md"
+placeholders = ["summary_path", "checks", "feature_map", "artifacts"]
+
+[templates."flow.gate_spec"]
+file = "flow/gate_spec.md"
+placeholders = ["repo", "role", "tag", "task_path", "criteria"]
+
 [templates."flow.gate_skills"]
 file = "flow/gate_skills.md"
 placeholders = ["skills"]

@@ -1,10 +1,15 @@
-"""``herdr-orq drain-patterns``: mine archived drain findings into deterministic rules.
+"""herdr-orq drain-patterns: mine archived drain findings into deterministic rules.
 
-Reads archived findings under ``<state_dir>/<flow>/archive/round-*/*.md`` (and
-``archive/*.md`` when present), groups repeated findings by deterministic category (or a
-normalized fallback key), and prints each pattern with a concrete check to promote it
-into: a lint rule, a pyright type check, an import-linter contract or a regression test.
-Read-only: nothing is written, and every sample is masked like the other reports.
+Reads archived findings under the flow archives, drops noise (placeholder-only bodies and
+the notices the flow writes itself), groups repeated findings per repo by deterministic
+category (or a normalized fallback key), and prints each pattern with a concrete check to
+promote it into: a lint rule, a pyright type check, an import-linter contract or a
+regression test.
+
+Optional --pr-comments OWNER/REPO adds the review comments humans left on that
+repository's pull requests, read with gh api (GET only). --promote ID --target REF and
+--dismiss ID record a pattern in a local registry so it stops resurfacing. Nothing is
+written to a repository or to GitHub, and every sample is masked like the other reports.
 """
 
 from __future__ import annotations
@@ -12,27 +17,38 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import TYPE_CHECKING
+import subprocess
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
-from herdr_kit.cli.exit_codes import EXIT_OK
+from herdr_kit.adapters.atomic_file import write_atomic
+from herdr_kit.cli.exit_codes import EXIT_OK, EXIT_USAGE
 from herdr_kit.cli.orq_traces import state_root
 from herdr_kit.orchestration.domain.drain_patterns import (
     DEFAULT_MIN_COUNT,
     ArchivedFinding,
     DrainPatternsReport,
+    Registry,
+    RegistryEntry,
+    hide_resolved,
     mine_drain_patterns,
     parse_archived_finding,
+    parse_registry,
+    render_registry,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
-    from pathlib import Path
 
     from herdr_kit.cli.orq_report import SubParsers
 
+REGISTRY_ENV = "HERDR_DRAIN_PATTERNS_REGISTRY"
+GH_TIMEOUT_S = 60.0
+
 
 def add_drain_patterns_parser(commands: SubParsers) -> None:
-    """Register the ``drain-patterns`` subcommand on herdr-orq's subparsers."""
+    """Register the drain-patterns subcommand on herdr-orq's subparsers."""
     parser = commands.add_parser(
         "drain-patterns",
         help="mine repeated archived drain findings and propose deterministic checks",
@@ -51,6 +67,35 @@ def add_drain_patterns_parser(commands: SubParsers) -> None:
         metavar="N",
         help=f"only patterns seen at least N times (default {DEFAULT_MIN_COUNT})",
     )
+    parser.add_argument(
+        "--pr-comments",
+        action="append",
+        default=None,
+        metavar="OWNER/REPO",
+        help="also mine human review comments on this GitHub repository's PRs "
+        "(read-only gh api; repeatable)",
+    )
+    parser.add_argument(
+        "--registry",
+        default=None,
+        metavar="FILE",
+        help="promotion registry (default $HERDR_DRAIN_PATTERNS_REGISTRY or "
+        "<flow state root>/../drain-patterns-registry.json)",
+    )
+    parser.add_argument(
+        "--include-resolved",
+        action="store_true",
+        help="also show patterns marked promoted or dismissed",
+    )
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--promote", default=None, metavar="ID", help="mark a pattern promoted")
+    action.add_argument("--dismiss", default=None, metavar="ID", help="mark a pattern dismissed")
+    parser.add_argument(
+        "--target",
+        default=None,
+        metavar="REF",
+        help="with --promote: the rule, test or check the pattern became",
+    )
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     parser.set_defaults(parent=".")
 
@@ -60,19 +105,155 @@ def run_drain_patterns(
     out: Callable[[str], None] = print,
     environ: Mapping[str, str] | None = None,
 ) -> int:
-    """Load archived findings, mine patterns above ``--min`` and print text or JSON."""
-    root = state_root(args, os.environ if environ is None else environ)
-    findings = load_archived_findings(root, flow=args.flow)
+    """Mine patterns, or record a promotion or dismissal in the registry."""
+    env = os.environ if environ is None else environ
+    root = state_root(args, env)
+    registry_path = _registry_path(args, root, env)
+    registry = _read_registry(registry_path)
+
+    if args.promote is not None or args.dismiss is not None:
+        return _record(args, registry_path, registry, out)
+    if args.target is not None:
+        print("herdr-orq drain-patterns: --target only applies with --promote", file=sys.stderr)
+        return EXIT_USAGE
+
+    findings = list(load_archived_findings(root, flow=args.flow))
+    notes: list[str] = []
+    requested: list[str] = args.pr_comments or []
+    for repo in requested:
+        comments, note = load_pr_review_comments(repo)
+        findings.extend(comments)
+        if note:
+            notes.append(note)
     report = mine_drain_patterns(findings, min_count=args.min)
+    report = hide_resolved(report, registry, include_resolved=args.include_resolved)
     if args.json:
-        out(json.dumps(report.to_document(), indent=1, ensure_ascii=False))
+        document = report.to_document()
+        if notes:
+            document["notes"] = notes
+        out(json.dumps(document, indent=1, ensure_ascii=False))
     else:
-        out(render_drain_patterns(report, flow=args.flow))
+        text = render_drain_patterns(report, flow=args.flow)
+        out("\n".join([text, *(f"  note: {note}" for note in notes)]))
     return EXIT_OK
 
 
+def _record(
+    args: argparse.Namespace,
+    registry_path: Path,
+    registry: Registry,
+    out: Callable[[str], None],
+) -> int:
+    if args.dismiss is not None and args.target is not None:
+        print("herdr-orq drain-patterns: --target only applies with --promote", file=sys.stderr)
+        return EXIT_USAGE
+    if args.promote is not None:
+        pattern_id: str = args.promote
+        registry[pattern_id] = RegistryEntry(status="promoted", target=args.target)
+    else:
+        pattern_id = str(args.dismiss)
+        registry[pattern_id] = RegistryEntry(status="dismissed")
+    try:
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(registry_path, render_registry(registry))
+    except OSError as exc:
+        print(f"herdr-orq drain-patterns: cannot write {registry_path}: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    entry = registry[pattern_id]
+    target = f" -> {entry.target}" if entry.target else ""
+    out(f"herdr-orq drain-patterns: {pattern_id} {entry.status}{target} ({registry_path})")
+    return EXIT_OK
+
+
+def _registry_path(args: argparse.Namespace, root: Path, env: Mapping[str, str]) -> Path:
+    if args.registry:
+        return Path(args.registry).expanduser()
+    if env.get(REGISTRY_ENV):
+        return Path(env[REGISTRY_ENV]).expanduser()
+    return root.parent / "drain-patterns-registry.json"
+
+
+def _read_registry(path: Path) -> Registry:
+    try:
+        return parse_registry(path.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+
+
+def load_pr_review_comments(repo: str) -> tuple[list[ArchivedFinding], str | None]:
+    """Human review comments on the pull requests of repo, read-only; a note if unavailable.
+
+    Missing gh, no login, offline, or a repository that is not on GitHub only produce a
+    note: the archived findings are still mined.
+    """
+    if repo.count("/") != 1 or not all(part.strip() for part in repo.split("/")):
+        return [], f"--pr-comments {repo}: expected OWNER/REPO"
+    argv = ["gh", "api", "--paginate", f"repos/{repo}/pulls/comments?per_page=100"]
+    try:
+        proc = subprocess.run(  # noqa: S603 (fixed argv, no shell)
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=GH_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = "gh not found" if isinstance(exc, FileNotFoundError) else f"gh failed ({exc})"
+        return [], f"--pr-comments {repo}: {reason}; PR review comments skipped"
+    if proc.returncode != 0:
+        detail = " ".join(proc.stderr.split())[:200] or f"exit {proc.returncode}"
+        return [], f"--pr-comments {repo}: gh api failed: {detail}; PR review comments skipped"
+    rows = _json_pages(proc.stdout)
+    if rows is None:
+        return [], f"--pr-comments {repo}: unexpected gh output; PR review comments skipped"
+    findings: list[ArchivedFinding] = []
+    for row in rows:
+        body = row.get("body")
+        if not isinstance(body, str) or not body.strip():
+            continue
+        user = row.get("user")
+        if isinstance(user, dict) and cast("dict[str, object]", user).get("type") == "Bot":
+            continue
+        comment_id = row.get("id")
+        path = row.get("path")
+        prefix = f"{path}: " if isinstance(path, str) and path else ""
+        findings.append(
+            parse_archived_finding(
+                repo.split("/", 1)[1],
+                "pr-review",
+                f"pr-review-{comment_id}.md",
+                prefix + body,
+            )
+        )
+    return findings, None
+
+
+def _json_pages(text: str) -> list[dict[str, object]] | None:
+    """Rows of one JSON array, or of several arrays gh api --paginate prints in a row."""
+    decoder = json.JSONDecoder()
+    rows: list[dict[str, object]] = []
+    index = 0
+    while True:
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if index >= len(text):
+            return rows
+        try:
+            page, index = decoder.raw_decode(text, index)
+        except ValueError:
+            return None
+        if not isinstance(page, list):
+            return None
+        rows.extend(
+            cast("dict[str, object]", row)
+            for row in cast("list[object]", page)
+            if isinstance(row, dict)
+        )
+
+
 def load_archived_findings(root: Path, flow: str | None = None) -> tuple[ArchivedFinding, ...]:
-    """Every archived finding under ``root``, optionally only one flow, sorted."""
+    """Every archived finding under root, optionally only one flow, sorted."""
     if not root.is_dir():
         return ()
     findings: list[ArchivedFinding] = []
@@ -89,23 +270,32 @@ def load_archived_findings(root: Path, flow: str | None = None) -> tuple[Archive
 
 def render_drain_patterns(report: DrainPatternsReport, *, flow: str | None = None) -> str:
     scope = f"flow {flow}" if flow else "all flows"
+    extra = ""
+    if report.ignored_noise:
+        extra += f", {report.ignored_noise} noise finding(s) ignored"
+    if report.hidden_resolved:
+        extra += f", {report.hidden_resolved} promoted/dismissed pattern(s) hidden"
     if report.total_findings == 0:
-        return f"herdr-orq drain-patterns: no archived findings ({scope})"
+        return f"herdr-orq drain-patterns: no archived findings ({scope}){extra}"
     if not report.patterns:
         return (
             f"herdr-orq drain-patterns: {report.total_findings} finding(s) in {scope}, "
-            f"no repeated pattern at min {report.min_count}"
+            f"no repeated pattern at min {report.min_count}{extra}"
         )
     lines = [
         f"herdr-orq drain-patterns: {report.total_findings} finding(s) in {scope}, "
-        f"{len(report.patterns)} pattern(s) at min {report.min_count}"
+        f"{len(report.patterns)} pattern(s) at min {report.min_count}{extra}"
     ]
+    current_repo: str | None = None
     for pattern in report.patterns:
+        if pattern.repo != current_repo:
+            current_repo = pattern.repo
+            lines.append(f"repo {current_repo}:")
         flows = ", ".join(pattern.flows) or "-"
         severities = ", ".join(pattern.severities) or "-"
         lines += [
             f"  {pattern.count}x  [{pattern.category}] {pattern.key}  "
-            f"flows: {flows}  severities: {severities}",
+            f"flows: {flows}  severities: {severities}  id: {pattern.pattern_id}",
             f"    sample: {pattern.sample}",
             f"    promote {pattern.suggestion.kind}: {pattern.suggestion.rule_hint} "
             f"- {pattern.suggestion.rationale}",
@@ -129,8 +319,8 @@ def _flow_dirs(root: Path, flow: str | None) -> list[Path]:
 
 
 def _round_dirs(archive: Path) -> list[Path]:
-    """Every archived batch: rounds (``round-N``, ``rN``), resets (``reset-<stamp>``) and
-    late issues (``issues``). Reset and late findings are often the unresolved ones."""
+    """Every archived batch: rounds (round-N, rN), resets (reset-<stamp>) and late issues
+    (issues). Reset and late findings are often the unresolved ones."""
     try:
         entries = list(archive.iterdir())
     except OSError:

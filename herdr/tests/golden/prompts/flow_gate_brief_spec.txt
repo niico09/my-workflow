@@ -1,0 +1,41 @@
+[Herdr flow] repo=demo@feat/x rol=qa ronda=1 diff=0123456789abcdef
+Foco: correctness. Es una review PRE-COMMIT y de solo lectura.
+
+Objetivo exacto (cwd /work/wt): lo que el developer todavía NO commiteó:
+    git -C /work/wt diff --cached     # staged
+    git -C /work/wt diff              # unstaged
+    git -C /work/wt ls-files --others --exclude-standard   # archivos nuevos (leelos)
+Revisá SOLO ese diff y su blast radius (llamadores, tests y contratos afectados).
+No edites ni borres archivos, no hagas stage, no commitees, no corras formatters que escriban.
+Nada de comandos destructivos (rm, git clean/restore/checkout/stash): te bloquean y
+frenan el flow. Si corrés tests en Python, usá PYTHONDONTWRITEBYTECODE=1.
+
+Un hallazgo accionable por post, con archivo:línea, severidad (blocker|major|minor) y arreglo:
+    printf '%s\n' "descripción del hallazgo" | herdr-flow post demo@feat/x qa --diff 0123456789abcdef
+
+Al final, SIEMPRE, publicá tu veredicto (aunque no haya hallazgos):
+    herdr-flow verdict demo@feat/x qa 0123456789abcdef --pass   # sin blocker ni major
+    herdr-flow verdict demo@feat/x qa 0123456789abcdef --fail
+
+Reglas: no le escribas al worker, no uses herdr agent prompt, no abras diálogo con
+otros agentes. Cuando hayas publicado todo, terminá el turno.
+
+## Spec check (strict): does this diff do what the task says?
+
+The task this flow implements is in `<state>/demo@feat/x/task.md`. Its acceptance criteria are:
+1. a valid password opens a session
+2. a wrong password shows an error and opens no session
+
+Judge the diff against EVERY criterion above, in addition to your usual focus. For each
+criterion, decide one status and give concrete evidence (file:line, test name, or command
+output):
+- met: the diff satisfies it, and the evidence shows it.
+- unmet: the diff does not satisfy it, or contradicts it.
+- unverifiable: you cannot confirm it from the diff, the tests, or the evidence you have.
+
+Strict rule: only "met" counts. Let N be the number of criteria that are unmet or
+unverifiable. Post one finding per unmet or unverifiable criterion (which criterion, why,
+and what would satisfy it), then record your verdict with N:
+    herdr-flow verdict demo@feat/x qa 0123456789abcdef --pass --spec-unmet N   # only if N is 0 and nothing else blocks
+    herdr-flow verdict demo@feat/x qa 0123456789abcdef --fail --spec-unmet N
+A --pass with N above 0 is recorded as a fail by herdr-flow.

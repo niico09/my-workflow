@@ -149,6 +149,15 @@ runs against both) and adds:
   back to the developer without waking reviewers; a `warn` failure only adds a minor
   finding. Run them manually with `herdr-flow precheck <repo> [--cwd DIR] [--dry-run]`
   (exit `4` on blocking failures). Without the key nothing changes.
+- Optional `"spec": "required"` on a gate profile (`defaults.gate_profiles.qa` or
+  `.review` in `flow.json`) anchors that gate to the task: when the flow was armed with
+  `--task-file` and the stored task has an `## Acceptance criteria` section, the gate brief
+  lists the task path and every criterion, and asks the gate to mark each one `met`,
+  `unmet` or `unverifiable` with evidence. The rule is strict: the gate records
+  `herdr-flow verdict <key> <role> <diff> --pass|--fail --spec-unmet N`, where `N` counts
+  unmet and unverifiable criteria, and a `--pass` with `N` above 0 is stored as a `fail`
+  with a blocker finding `<role>-spec-<diff>.md`. Flows armed without a task file, tasks
+  without acceptance criteria, and gates without the key are unchanged.
 - Optional `verify` on a repo entry runs a real UI/API verification command with the prechecks
   (`cmd`, `feature_map`, `artifacts_dir`, `timeout_s`, `mode`). Start with
   [the feature-map template](docs/templates/feature-map.md) and
@@ -156,6 +165,12 @@ runs against both) and adds:
   artifact paths written during this run (older files are left alone and not listed), redacts secrets
   (values of secret-named environment variables and of the repo's `.env`), stores a compact summary in the flow state, and appends a
   `Verification` section with outcomes and local artifact paths to the PR delivery prompt.
+  Once that summary exists for the diff under review, every gate brief ends with a
+  `Runtime verification evidence` section: the summary path, each check's outcome, the
+  feature map and the artifact paths, so reviewers inspect the runtime evidence before
+  their verdict. Without a readable summary for that exact diff the brief is unchanged.
+  `herdr-flow review` builds the briefs after its precheck, so they carry the summary of
+  the verification that just ran.
 - `herdr-orq traces [--flow KEY] [--exporter otlp|console] [--endpoint URL]` rebuilds one
   trace per flow from `events.jsonl` (a root `herdr.flow` span and one span per event, with
   OpenInference and OpenTelemetry GenAI attributes) and exports it. It needs the optional
@@ -425,6 +440,20 @@ integrates the PRs locally and verifies them end to end.
   ERA001/BLE001 or a custom rule with a root-cause message, a pyright type check, an
   import-linter contract, or a regression test) instead of growing AGENTS.md or skills;
   text and samples are masked (`***`) like the other reports.
+  Signal cleanup: placeholder-only bodies (a stray `$1`) and the notices the flow
+  writes itself (precheck failures, the tests guard, the spec check) are ignored and
+  counted as noise; patterns are grouped per repo (`repo@branch` belongs to `repo`)
+  and each carries a stable `id`.
+- `herdr-orq drain-patterns --pr-comments OWNER/REPO` (repeatable) also mines the review
+  comments humans left on that repository's pull requests, read with
+  `gh api --paginate repos/OWNER/REPO/pulls/comments` (GET only; bot comments skipped).
+  Without `gh`, offline, not logged in, or for a repository not on GitHub, it prints a
+  note and still mines the archived findings. Nothing is written to GitHub.
+- `herdr-orq drain-patterns --promote ID [--target REF]` or `--dismiss ID` records the
+  pattern in a local registry (`--registry FILE`, else `$HERDR_DRAIN_PATTERNS_REGISTRY`,
+  else `drain-patterns-registry.json` next to the flow state root), so promoted or
+  dismissed patterns stop resurfacing; `--include-resolved` shows them again. The
+  registry is the only file this command writes: it never edits a target repository.
 - `herdr-orq gate --baseline ID --candidate ID [--min-runs N] [--parent DIR] [--json]`
   decides from past runs whether a candidate harness may replace the baseline. It mines
   the same rates as `failures` for both ids and compares each one (lower is better): a

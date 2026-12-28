@@ -116,6 +116,7 @@ from herdr_kit.flow.domain.delivery import (
 from herdr_kit.flow.domain.errors import AgentSuffixInUseError, AlreadyArmedError, FlowError
 from herdr_kit.flow.domain.flow_key import MAX_AGENT_NAME, FlowKey, resolve_agents, slugify  # noqa: F401
 from herdr_kit.flow.domain.impossible import CapReport, render_impossible
+from herdr_kit.flow.domain.spec_check import format_criteria, parse_acceptance_criteria
 from herdr_kit.flow.domain.tests_gate import (
     MAX_OUTPUT_CHARS,
     Change,
@@ -262,8 +263,14 @@ def build_brief(
     profile: dict | None = None,
     cwd: str | None = None,
     diff_hash: str | None = None,
+    *,
+    state: RepoState | None = None,
 ) -> str:
-    """The other half of the loop: tell a gate there is work, and teach it the only channel."""
+    """The other half of the loop: tell a gate there is work, and teach it the only channel.
+
+    With `state`, a gate whose profile says `"spec": "required"` also gets the task's
+    acceptance criteria (see :func:`_with_spec_check`).
+    """
     profile = profile or {}
     skills = profile.get("skills") or []
     skills_block = ""
@@ -286,7 +293,55 @@ def build_brief(
     )
     if profile.get("tests") == "required":
         brief = _with_test_evidence(brief, diff_hash or "-")
+    if state is not None and profile.get("spec") == "required":
+        brief = _with_spec_check(brief, repo, role, state, diff_hash or "-")
+    if state is not None and diff_hash:
+        brief = _with_verify_evidence(brief, state, diff_hash)
     return brief
+
+
+def _with_verify_evidence(brief: str, state: RepoState, diff_hash: str) -> str:
+    """Append where this diff's runtime verification summary and artifacts are.
+
+    Only when a readable `verify_summary.<diff>.json` exists for this exact diff; a flow
+    without runtime verification, or a diff not verified yet, gets the brief unchanged.
+    """
+    summary = _read_verify_summary(state, diff_hash)
+    if summary is None:
+        return brief
+    checks = "\n".join(f"- {name}: {status}" for name, status in summary.checks) or "- (none)"
+    artifacts = "\n".join(f"- `{path}`" for path in summary.artifacts) or "- (none)"
+    feature_map = (
+        f"\nFeature map: `{summary.feature_map}`\n" if summary.feature_map is not None else ""
+    )
+    section = _harness().render(
+        "flow.gate_verify",
+        summary_path=str(state.root / f"verify_summary.{diff_hash}.json"),
+        checks=checks,
+        feature_map=feature_map,
+        artifacts=artifacts,
+    )
+    return brief.rstrip("\n") + "\n\n" + section.rstrip("\n") + "\n"
+
+
+def _with_spec_check(brief: str, repo: dict, role: str, state: RepoState, tag: str) -> str:
+    """Append the spec check when the flow has a task with acceptance criteria.
+
+    A flow armed without `--task-file`, or whose task has no acceptance criteria, is
+    exempt: the brief stays exactly as it was.
+    """
+    criteria = parse_acceptance_criteria(state.task())
+    if not criteria:
+        return brief
+    section = _harness().render(
+        "flow.gate_spec",
+        repo=repo["name"],
+        role=role,
+        tag=tag,
+        task_path=str(state.task_file),
+        criteria=format_criteria(criteria),
+    )
+    return brief.rstrip("\n") + "\n\n" + section.rstrip("\n") + "\n"
 
 
 _VERDICT_STEP = "Al final, SIEMPRE, publicá tu veredicto"
@@ -712,13 +767,15 @@ def cmd_review(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     profiles = gate_profiles(config)
-    briefs = [
-        (role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash))
-        for role in roles
-    ]
+
+    def briefs_now() -> list[tuple[str, str]]:
+        return [
+            (role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash, state=state))
+            for role in roles
+        ]
 
     if args.dry_run:
-        for _role, brief in briefs:
+        for _role, brief in briefs_now():
             print(brief)
             print()
         print(f"[dry run] no se envió nada; el diff {diff_hash} sigue sin revisar")
@@ -743,7 +800,10 @@ def cmd_review(args: argparse.Namespace) -> int:
             )
             return EXIT_GATE
 
-    errors = prompt_gates(repo, briefs, parallel=not args.serial, state=state, round_number=current)
+    # Built after the precheck so the gates see the verification summary of this run.
+    errors = prompt_gates(
+        repo, briefs_now(), parallel=not args.serial, state=state, round_number=current
+    )
     if errors:
         for role, detail in errors:
             print(f"herdr-flow: {gates[role]} ({role}) failed: {detail}", file=sys.stderr)
@@ -1165,12 +1225,49 @@ def cmd_verdict(args: argparse.Namespace) -> int:
         verdict = require_tests(args, state, repo)
     elif mode == "warn":
         warn_untested(args, state, repo)
+    if getattr(args, "spec_unmet", 0) > 0:
+        verdict = require_spec(args, state, verdict)
     (state.verdict_dir / f"{args.role}.{args.diff_hash}").write_text(
         verdict + "\n", encoding="utf-8"
     )
     state.record_event(args.role, "verdict", verdict, state.round())
     print(f"{args.repo}: {args.role} -> {verdict} @ {args.diff_hash}")
     return EXIT_OK
+
+
+def require_spec(args: argparse.Namespace, state: RepoState, verdict: str) -> str:
+    """Strict spec rule: a verdict reporting unmet or unverifiable criteria cannot pass."""
+    count: int = args.spec_unmet
+    noun = "criterion" if count == 1 else "criteria"
+    state.ensure()
+    path = state.inbox / f"{args.role}-spec-{args.diff_hash}.md"
+    path.write_text(
+        f"<!-- herdr-flow role={args.role} diff={args.diff_hash} -->\n"
+        f"blocker: spec check: the gate {args.role} found {count} acceptance {noun} "
+        f"unmet or unverifiable (--spec-unmet {count}). Satisfy every acceptance criterion "
+        f"of the task ({state.task_file}) and show the evidence.\n",
+        encoding="utf-8",
+    )
+    if verdict == "pass":
+        print(
+            f"{args.repo}: {args.role} pass -> fail: spec check, {count} acceptance {noun} "
+            "unmet or unverifiable",
+            file=sys.stderr,
+        )
+        return "fail"
+    return verdict
+
+
+def _non_negative(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        msg = f"must be a whole number, got {raw!r}"
+        raise argparse.ArgumentTypeError(msg) from None
+    if value < 0:
+        msg = f"must be 0 or more, got {value}"
+        raise argparse.ArgumentTypeError(msg)
+    return value
 
 
 def cmd_tests_baseline(args: argparse.Namespace) -> int:
@@ -1967,7 +2064,7 @@ def run_cycle(
             if outcome.warnings:
                 log(f"precheck con {len(outcome.warnings)} aviso(s) no bloqueante(s)")
     briefs = [
-        (role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash))
+        (role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash, state=state))
         for role in roles
     ]
     errors = prompt_gates(repo, briefs, parallel=True, state=state, round_number=current)
@@ -2869,6 +2966,14 @@ def build_parser() -> argparse.ArgumentParser:
     group = verdict.add_mutually_exclusive_group(required=True)
     group.add_argument("--pass", dest="passed", action="store_true")
     group.add_argument("--fail", dest="passed", action="store_false")
+    verdict.add_argument(
+        "--spec-unmet",
+        type=_non_negative,
+        default=0,
+        metavar="N",
+        help="how many acceptance criteria the gate found unmet or unverifiable "
+        "(spec check); above 0 a --pass is recorded as a fail, with a finding",
+    )
     verdict.add_argument(
         "--tests-output",
         metavar="FILE",
