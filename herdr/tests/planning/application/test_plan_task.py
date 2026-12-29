@@ -181,6 +181,17 @@ def test_explore_runs_read_only_with_secrets_denied_when_the_runner_can_deny() -
     assert runner.requests[0].denied_paths == SECRET_GLOBS
 
 
+def test_the_prompt_requires_goal_and_empirical_check_when_parent_documents_define_them() -> None:
+    runner = ScriptedRunner([VALID_ANSWER])
+
+    planner().plan(REQUEST, runner)
+
+    prompt = runner.requests[0].prompt
+    assert "`design-principles.md` or `project-goals.md`" in prompt
+    assert "which project or subsystem goal it advances" in prompt
+    assert "empirical verification check in `acceptance`" in prompt
+
+
 def test_explore_stays_tool_less_on_a_runner_that_cannot_deny_paths() -> None:
     runner = ScriptedRunner([VALID_ANSWER], name="pi", path_denies=False)
 

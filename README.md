@@ -6,7 +6,7 @@ I work with coding agents. Each top-level folder is one piece.
 | Folder | What it holds |
 | --- | --- |
 | [`herdr/`](herdr/) | **herdr-kit**: `herdr-orq` (plans a task, runs parallel `herdr-flow` worktree flows, verifies the result) and `herdr-flow` (findings relay with a hard round cap). See [`herdr/README.md`](herdr/README.md). |
-| [`skills/`](skills/) | Agent skills: review gates for herdr-flow. |
+| [`skills/`](skills/) | Agent skills: review gates for herdr-flow and a pre-plan empirical research routine. |
 | [`linux/`](linux/) | Hyprland keybinds, herdr helper scripts and small shell shortcuts. See [`linux/README.md`](linux/README.md). |
 
 More folders with other configuration will be added alongside `herdr/`.
@@ -19,6 +19,7 @@ Reusable agent skills live under `skills/`. `scripts/sync-herdr` only replaces `
 | --- | --- |
 | [`skills/review-correctness/`](skills/review-correctness/) | Pre-commit review of an uncommitted diff for correctness, security and tests. Used by the herdr-flow QA gate. |
 | [`skills/review-design/`](skills/review-design/) | Pre-commit review for design and simplicity (SOLID, DRY, blast radius). Used by the herdr-flow review gate. |
+| [`skills/empirical-research/`](skills/empirical-research/) | Pre-plan research routine: reads design principles and project goals, gathers evidence from code, evals and reports, and returns a go or drop verdict before code is written. |
 
 ### Install
 
@@ -27,6 +28,7 @@ Symlink or copy a skill folder into the agent directory you use, for example:
 ```bash
 ln -s "$PWD/skills/review-correctness" ~/.agents/skills/review-correctness
 ln -s "$PWD/skills/review-design" ~/.agents/skills/review-design
+ln -s "$PWD/skills/empirical-research" ~/.agents/skills/empirical-research
 ```
 
 The same idea works for `~/.claude/skills`, `~/.codex/skills` or `~/.config/opencode/skills`. Or, with the skills CLI:
@@ -34,6 +36,7 @@ The same idea works for `~/.claude/skills`, `~/.codex/skills` or `~/.config/open
 ```bash
 npx skills add niico09/my-workflow --skill review-correctness
 npx skills add niico09/my-workflow --skill review-design
+npx skills add niico09/my-workflow --skill empirical-research
 ```
 
 
