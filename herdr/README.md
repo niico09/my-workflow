@@ -116,7 +116,7 @@ runs against both) and adds:
   (`***`). A later cap overwrites the file with the latest state; the cap notification names
   its path.
 - Every flow keeps `<state>/<key>/events.jsonl`: one line per event with a time, an actor
-  (`owner`, `flow` or a gate role), an action (`arm`, `post`, `verdict`, `gate`, `tests`,
+  (`owner`, `flow` or a gate role), an action (`arm`, `post`, `verdict`, `gate`, `tests`, `scope`,
   `worktree`, `review`, `round`, `cap`, `delivery`, `accept-delivery`, `reset`), a result and,
   when it applies, the round. Timed stages (each gate prompt, the review cycle, each round sent) also carry
   `duration_ms`, and `input_tokens`/`output_tokens` when the agent reports them (herdr does
@@ -158,6 +158,15 @@ runs against both) and adds:
   unmet and unverifiable criteria, and a `--pass` with `N` above 0 is stored as a `fail`
   with a blocker finding `<role>-spec-<diff>.md`. Flows armed without a task file, tasks
   without acceptance criteria, and gates without the key are unchanged.
+- Optional `"scope": "warn"` on a gate profile (normally `review`) compares the diff with
+  the paths the task declared. `herdr-orq plan` writes each task's `touches` into the task
+  file as a `## Touches` list (a hand-written `--task-file` can carry the same section). When
+  the gate records its verdict on that exact diff, every changed path no touch covers is
+  listed (up to 20) in one minor, informative finding (`warn-scope-<diff>.md`); the verdict never changes. A touch
+  covers itself and everything under it, `.` is the whole repo, and `*`/`**` work as globs.
+  Tests and prose docs (`.md`, `.rst`, `.adoc`) are always in scope; config, lockfiles and CI
+  are not. Each check writes a `scope` event (`ok` or `issue`), so its noise can be measured.
+  Flows without a task or without touches, and gates without the key, are unchanged.
 - PR review guide: the delivery prompt (single or stacked PRs) ends with a block asking
   the developer to add a `## Before you read the diff` section to each PR body, after the
   summary and before `Review herdr-flow`: `Hardest to undo if wrong` (irreversible or

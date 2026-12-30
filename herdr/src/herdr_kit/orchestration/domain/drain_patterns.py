@@ -30,10 +30,10 @@ DEFAULT_MIN_COUNT = 2
 
 type RegistryStatus = Literal["promoted", "dismissed"]
 
-# Findings the flow itself writes (precheck failures, the tests guard, the spec check):
-# they are already deterministic checks, so mining them only adds noise.
+# Findings the flow itself writes (precheck failures, the tests guard, the spec and
+# scope checks): they are already deterministic checks, so mining them only adds noise.
 _FLOW_FINDING_FILE = re.compile(
-    r"^(?:warn-)?precheck-|(?:^|-)tests-[0-9a-f]{16}\.md$|^warn-untested-|-spec-[0-9a-f]{16}\.md$"
+    r"^(?:warn-)?precheck-|(?:^|-)tests-[0-9a-f]{16}\.md$|^warn-(?:untested|scope)-|-spec-[0-9a-f]{16}\.md$"
 )
 _FLOW_FINDING_TEXT = (
     re.compile(r"deterministic pre-review checks failed", re.IGNORECASE),

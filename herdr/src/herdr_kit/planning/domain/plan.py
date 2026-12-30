@@ -132,10 +132,12 @@ def _strings(value: object) -> tuple[str, ...]:
 
 def task_markdown(task: PlannedTask, api_contract: str | None) -> str:
     """The task file a developer agent receives: its brief, acceptance criteria, the
-    tasks it builds on and the run's shared API contract."""
+    paths it is expected to touch, the tasks it builds on and the run's shared API contract."""
     lines = [f"# {task.title}", "", task.body.strip(), ""]
     if task.acceptance:
         lines += ["## Acceptance criteria", "", *(f"- [ ] {a}" for a in task.acceptance), ""]
+    if task.touches:
+        lines += ["## Touches", "", *(f"- `{t}`" for t in task.touches), ""]
     if task.depends_on:
         lines += ["## Builds on", "", *(f"- {d}" for d in task.depends_on), ""]
     if api_contract:

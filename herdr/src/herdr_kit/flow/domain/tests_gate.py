@@ -93,14 +93,15 @@ def classify(paths: Iterable[str]) -> Change:
     code = tests = False
     for raw in paths:
         path = PurePosixPath(raw)
-        if _is_test(path):
+        if is_test(path):
             tests = True
         elif not _is_non_code(path):
             code = True
     return Change(code=code, tests=tests)
 
 
-def _is_test(path: PurePosixPath) -> bool:
+def is_test(path: PurePosixPath) -> bool:
+    """A test file by its name, or any file under a test folder."""
     return bool(_TEST_NAME.match(path.name)) or any(p in _TEST_DIRS for p in path.parts[:-1])
 
 
