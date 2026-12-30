@@ -138,6 +138,11 @@ ensure_dir "$INSTALL_HOME/.config/systemd/user"
 link_one "$HERE/herdr-scripts/herdr-semaforos.service" \
   "$INSTALL_HOME/.config/systemd/user/herdr-semaforos.service"
 
+# --- Pi extension ---
+ensure_dir "$INSTALL_HOME/.pi/agent/extensions"
+link_one "$HERE/pi/extensions/session-topic.ts" \
+  "$INSTALL_HOME/.pi/agent/extensions/session-topic.ts"
+
 cat <<EOM
 
 Manual steps (not done by this script):
