@@ -117,6 +117,7 @@ from herdr_kit.flow.domain.errors import AgentSuffixInUseError, AlreadyArmedErro
 from herdr_kit.flow.domain.flow_key import MAX_AGENT_NAME, FlowKey, resolve_agents, slugify  # noqa: F401
 from herdr_kit.flow.domain.implementation_notes import read_implementation_notes
 from herdr_kit.flow.domain.impossible import CapReport, mask_secrets, render_impossible
+from herdr_kit.flow.domain.scope_check import out_of_scope, parse_touches, scope_warning
 from herdr_kit.flow.domain.spec_check import format_criteria, parse_acceptance_criteria
 from herdr_kit.flow.domain.tests_gate import (
     MAX_OUTPUT_CHARS,
@@ -1176,15 +1177,20 @@ def candidate_paths(cwd: str) -> list[str] | None:
     return sorted(set(names))
 
 
-def change_of(state: RepoState, repo: dict, diff_hash: str) -> Change | None:
-    """What the candidate touches, or ``None`` when it is not the diff the verdict names."""
+def reviewed_paths(state: RepoState, repo: dict, diff_hash: str) -> list[str] | None:
+    """The candidate's paths, or ``None`` when it is not the diff the verdict names."""
     try:
         cwd = flow_cwd(state, repo)
         if candidate_hash(cwd) != diff_hash:
             return None
     except FlowError:
         return None
-    paths = candidate_paths(cwd)
+    return candidate_paths(cwd)
+
+
+def change_of(state: RepoState, repo: dict, diff_hash: str) -> Change | None:
+    """What the reviewed candidate touches, or ``None`` when it is not known."""
+    paths = reviewed_paths(state, repo, diff_hash)
     return None if paths is None else classify(paths)
 
 
@@ -1244,6 +1250,30 @@ def warn_untested(args: argparse.Namespace, state: RepoState, repo: dict) -> Non
     print(f"{args.repo}: {message}", file=sys.stderr)
 
 
+def warn_out_of_scope(args: argparse.Namespace, state: RepoState, repo: dict) -> None:
+    """Profile ``"scope": "warn"``: a path outside the task's touches is a minor finding.
+
+    A flow whose task declares no touches is exempt, and nothing is said about a candidate
+    that is no longer the reviewed diff.
+    """
+    touches = parse_touches(state.task())
+    paths = reviewed_paths(state, repo, args.diff_hash) if touches else None
+    if paths is None:
+        return
+    message = scope_warning(out_of_scope(paths, touches))
+    state.record_event(args.role, "scope", "ok" if message is None else "issue", state.round())
+    if message is None:
+        return
+    state.ensure()
+    # Named like `warn-untested-`, for the same reason.
+    path = state.inbox / f"warn-scope-{args.diff_hash}.md"
+    path.write_text(
+        f"<!-- herdr-flow role={args.role} diff={args.diff_hash} -->\nminor: {message}\n",
+        encoding="utf-8",
+    )
+    print(f"{args.repo}: {message}", file=sys.stderr)
+
+
 def cmd_verdict(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     repo = resolve_flow(config, args.repo, args.state_dir)
@@ -1254,11 +1284,14 @@ def cmd_verdict(args: argparse.Namespace) -> int:
     state = RepoState(args.state_dir, args.repo)
     state.verdict_dir.mkdir(parents=True, exist_ok=True)
     verdict = "pass" if args.passed else "fail"
-    mode = (gate_profiles(config).get(args.role) or {}).get("tests")
+    profile = gate_profiles(config).get(args.role) or {}
+    mode = profile.get("tests")
     if mode == "required" and args.passed:
         verdict = require_tests(args, state, repo)
     elif mode == "warn":
         warn_untested(args, state, repo)
+    if profile.get("scope") == "warn":
+        warn_out_of_scope(args, state, repo)
     if getattr(args, "spec_unmet", 0) > 0:
         verdict = require_spec(args, state, verdict)
     (state.verdict_dir / f"{args.role}.{args.diff_hash}").write_text(

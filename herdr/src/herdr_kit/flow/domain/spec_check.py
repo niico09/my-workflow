@@ -9,13 +9,9 @@ diff against the spec, and the gate reports how many are unmet or unverifiable.
 
 from __future__ import annotations
 
-import re
-import unicodedata
 from dataclasses import dataclass
 
-_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
-_ITEM = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*\S)\s*$")
-_FENCE = re.compile(r"^\s*(?:`{3}|~~~)")
+from herdr_kit.flow.domain.task_sections import section_items
 
 _CRITERIA_HEADINGS = frozenset(
     {
@@ -44,31 +40,7 @@ def parse_acceptance_criteria(task: str | None) -> tuple[AcceptanceCriterion, ..
     section holds no list items: the flow is then exempt from the spec check.
     Continuation lines of an item (indented, not a new item) are joined to it.
     """
-    if not task:
-        return ()
-    items: list[str] = []
-    level: int | None = None
-    fenced = False
-    for line in task.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-            continue
-        if fenced:
-            continue
-        heading = _HEADING.match(line)
-        if heading is not None:
-            if level is not None and len(heading.group(1)) <= level:
-                break
-            if level is None and _is_criteria_heading(heading.group(2)):
-                level = len(heading.group(1))
-            continue
-        if level is None:
-            continue
-        item = _ITEM.match(line)
-        if item is not None:
-            items.append(item.group(2).strip())
-        elif items and line[:1].isspace() and line.strip():
-            items[-1] = f"{items[-1]} {line.strip()}"
+    items = section_items(task, _CRITERIA_HEADINGS)
     return tuple(
         AcceptanceCriterion(number=index, text=text) for index, text in enumerate(items, start=1)
     )
@@ -77,10 +49,3 @@ def parse_acceptance_criteria(task: str | None) -> tuple[AcceptanceCriterion, ..
 def format_criteria(criteria: tuple[AcceptanceCriterion, ...]) -> str:
     """The numbered criteria, one per line, as the gate brief lists them."""
     return "\n".join(f"{criterion.number}. {criterion.text}" for criterion in criteria)
-
-
-def _is_criteria_heading(text: str) -> bool:
-    plain = unicodedata.normalize("NFKD", text)
-    plain = "".join(char for char in plain if not unicodedata.combining(char))
-    plain = re.sub(r"[^a-z0-9]+", " ", plain.lower()).strip()
-    return plain in _CRITERIA_HEADINGS

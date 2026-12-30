@@ -40,6 +40,7 @@ def finding(text: str, filename: str = "review-1.md") -> ArchivedFinding:
         ("major: redundant comment", "precheck-0123456789abcdef.md"),
         ("minor: anything", "warn-precheck-0123456789abcdef.md"),
         ("minor: anything", "warn-untested-0123456789abcdef.md"),
+        ("minor: anything", "warn-scope-0123456789abcdef.md"),
         ("blocker: anything", "qa-tests-0123456789abcdef.md"),
         ("blocker: anything", "qa-spec-0123456789abcdef.md"),
         (
@@ -55,6 +56,18 @@ def test_placeholders_and_flow_generated_notices_are_noise(text: str, filename: 
 
 def test_a_real_finding_that_mentions_a_placeholder_is_kept() -> None:
     assert not is_noise(finding("major: printf uses $1 without quoting in scripts/run.sh:4"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "minor: spec check: AC2 has no test",
+        "minor: scope check: this helper is missing in auth",
+        "Scope check: extra file",
+    ],
+)
+def test_a_reviewer_finding_worded_like_a_flow_check_is_kept(text: str) -> None:
+    assert not is_noise(finding(text))
 
 
 def test_patterns_are_grouped_and_printed_by_repo(

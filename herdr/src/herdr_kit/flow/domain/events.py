@@ -30,6 +30,7 @@ ACTIONS = frozenset(
         "gate",
         "precheck",
         "tests",
+        "scope",
         "worktree",
         "round",
         "cap",
