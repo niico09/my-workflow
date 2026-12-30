@@ -21,6 +21,7 @@ The script links:
 - `hypr/config/*.lua` and `hypr/scripts/` → `~/.config/hypr/...`
 - `herdr-scripts/herdr-*` and `bin/*` → `~/.local/bin`
 - `herdr-scripts/herdr-semaforos.service` → `~/.config/systemd/user/`
+- `pi/extensions/session-topic.ts` → `~/.pi/agent/extensions/session-topic.ts`
 
 It never touches fish, zsh, `monitors.conf`, `monitors.lua` or `lib/`. If a
 destination already exists and is not the intended symlink, it is moved to
@@ -74,6 +75,17 @@ Symlinked to `~/.local/bin`. Python 3 stdlib only.
 | `herdr-layout` | Apply declarative pane layouts from `~/.config/herdr/layouts.json`. |
 | `herdr-spaces` | Materialise grouped workspaces from `~/.config/herdr/spaces.json` (dry run by default; `--apply` writes). |
 | `herdr-semaforos` | Report git dirty/ahead/behind as workspace tokens. `service install` or the unit in this folder runs it as a systemd user daemon. |
+
+## Pi session-topic extension
+
+`pi/extensions/session-topic.ts` is a Pi extension, linked to
+`~/.pi/agent/extensions/session-topic.ts`. It names each interactive Pi session
+after its first message and reports the name to herdr, so the `herdr.auto-title`
+plugin labels the tab. It never replaces a name set with `/name`, makes one short
+call to the session's own model per new chat, and sessions already open need
+`/reload`.
+
+Run the tests with `node --test linux/pi/tests/session-topic.test.ts linux/tests/install.test.ts`.
 
 ## bin and bash
 
