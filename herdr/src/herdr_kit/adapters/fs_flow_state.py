@@ -9,6 +9,7 @@ Layout under the state root (default ``$XDG_STATE_HOME/herdr/flow``)::
     <key>/verdicts/<role>.<diff_hash>   "pass" | "fail"
     <key>/test_baseline    tests the base runs ("N\\n"); absent until a gate proves one
     <key>/processed_hash   last diff the review cycle finished with
+    <key>/PRECHECK_BLOCKED.md   prechecks the base fails too: a human has to act
     <key>/cwd, branch, base_branch, pr_url, awaiting_pr, contract_sent, issues
     <key>/delivery_issue   why the discovered PR is not accepted yet (absent when it is)
     <key>/delivery_accepted   PR URL the owner confirmed with ``accept-delivery``
@@ -58,6 +59,7 @@ class FilesystemFlowState:
         self.cycle_lock_file = self.root / "cycle.lock"
         self.watch_log = self.root / "watch.log"
         self.processed_file = self.root / "processed_hash"
+        self.precheck_hold_file = self.root / "PRECHECK_BLOCKED.md"
         self.contract_file = self.root / "contract_sent"
         self.pr_file = self.root / "pr_url"
         self.base_file = self.root / "base_branch"

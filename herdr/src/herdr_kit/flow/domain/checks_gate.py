@@ -61,6 +61,14 @@ class PrecheckOutcome:
     tests_reasons: tuple[tuple[CheckRunResult, str], ...] = ()
     """Why the tests gate failed a ``tests`` check that exited 0, for each one it failed."""
 
+    pre_existing: tuple[CheckRunResult, ...] = ()
+    """Blocking failures the base of the flow has too; empty when nobody looked."""
+
+    @property
+    def needs_human(self) -> bool:
+        """Every blocking failure is pre-existing: the developer has nothing to fix."""
+        return not self.passed and all(r in self.pre_existing for r in self.blocking_failures)
+
     def tests_reason(self, result: CheckRunResult) -> str | None:
         """The tests-gate reason ``result`` failed for, or ``None`` when it did not."""
         return next((reason for judged, reason in self.tests_reasons if judged is result), None)
@@ -201,6 +209,17 @@ def _status(result: CheckRunResult) -> str:
     return f"exit code {result.exit_code}"
 
 
+def format_precheck_hold(diff_hash: str, outcome: PrecheckOutcome) -> str:
+    """The report for the human when only pre-existing failures stop ``diff_hash``."""
+    finding = format_precheck_finding(diff_hash, outcome)
+    _marker, _blocker, details = finding.split("\n", 2)
+    return (
+        f"# Prechecks blocked before the review of diff {diff_hash}\n\n"
+        "These checks fail in the same way on the base, so the developer was not asked to fix "
+        "them and no round was spent.\n" + details
+    )
+
+
 def format_precheck_finding(
     diff_hash: str, outcome: PrecheckOutcome, *, max_tail_chars: int = 4000
 ) -> str:
@@ -226,6 +245,11 @@ def format_precheck_finding(
     for result in failed:
         lines.append(f"## {result.check.name} ({result.check.mode}) - {_status(result)}")
         lines.append(f"command: `{shlex.join(result.check.cmd)}`")
+        if result in outcome.pre_existing:
+            lines.append(
+                "note: this check already fails on the base in the same way, so this diff did "
+                "not cause it. Leave it as it is unless the task asks for it."
+            )
         if result.check.kind == "tests" and result.executed_tests is not None:
             lines.append(f"executed tests: {result.executed_tests}")
         tests_reason = outcome.tests_reason(result)

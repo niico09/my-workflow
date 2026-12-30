@@ -86,6 +86,12 @@ from herdr_kit.adapters.flow_config_file import DEFAULT_CONFIG_PATH, load_flow_c
 from herdr_kit.adapters.fs_flow_state import FilesystemFlowState
 from herdr_kit.adapters.fs_harness import HARNESS_ENV, load_selected_harness
 from herdr_kit.adapters.herdr_cli import HerdrCli
+from herdr_kit.adapters.overlay_baseline import (
+    OverlayBaseline,
+    changed_paths,
+    merge_base,
+    sweep_scratch,
+)
 from herdr_kit.adapters.task_file import read_task_file
 from herdr_kit.cli.exit_codes import (
     EXIT_ALREADY_ARMED,
@@ -98,12 +104,15 @@ from herdr_kit.cli.exit_codes import (
 )
 from herdr_kit.cli.flow_wait import add_wait_parser
 from herdr_kit.flow.application.onboarding import ONBOARDING_TEMPLATES, DeveloperOnboarding
+from herdr_kit.flow.application.precheck_baseline import with_pre_existing
+from herdr_kit.flow.domain.baseline import baseline_enabled, moves_dependencies
 from herdr_kit.flow.domain.checks_gate import (
     CheckRunResult,
     PrecheckOutcome,
     PreReviewCheck,
     evaluate_prechecks,
     format_precheck_finding,
+    format_precheck_hold,
     parse_pre_review_checks,
 )
 from herdr_kit.flow.domain.config import DEFAULT_TIMEOUT_MS, ROLE_RE, FlowConfig
@@ -552,6 +561,7 @@ def reset_state(state: RepoState) -> tuple[int, Path | None]:
     state.clear_delivery_issue()
     state.delivery_accepted_file.unlink(missing_ok=True)
     state.clear_test_baseline()
+    state.precheck_hold_file.unlink(missing_ok=True)
     state.implementation_notes_file.unlink(missing_ok=True)
     return len(files), moved
 
@@ -572,6 +582,16 @@ def notify_cap(state: RepoState, repo: dict, round_number: int) -> None:
     if detail is not None:
         body += f" Detalle en {detail}."
     HERDR.notify(title, body)
+
+
+def notify_precheck_hold(state: RepoState, repo: dict, outcome: PrecheckOutcome) -> None:
+    """Only the human can fix what the base fails too; no agent is prompted."""
+    names = ", ".join(result.check.name for result in outcome.blocking_failures)
+    HERDR.notify(
+        f"herdr-flow: {repo['name']} frenado por el entorno o la base",
+        f"{names} falla igual sin el cambio del developer. Detalle en "
+        f"{state.precheck_hold_file}. Cuando lo arregles: herdr-flow precheck {repo['name']}",
+    )
 
 
 def write_impossible(state: RepoState, repo: dict, round_number: int) -> Path | None:
@@ -818,6 +838,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     checks = pre_review_checks_for(config, repo)
     if checks:
+        was_held = state.precheck_hold_file.exists()
         outcome = _apply_precheck(
             checks,
             cwd,
@@ -825,10 +846,13 @@ def cmd_review(args: argparse.Namespace) -> int:
             state,
             current=current,
             verify_cfg=verify_config_for(config, repo),
+            base_commit=precheck_base(config, repo, state, cwd),
         )
         if not outcome.passed:
+            if was_held and not outcome.needs_human:  # the watcher sends it to the developer
+                state.processed_file.unlink(missing_ok=True)
             names = ", ".join(result.check.name for result in outcome.blocking_failures)
-            finding = state.inbox / f"precheck-{diff_hash}.md"
+            finding = precheck_report(state, diff_hash, outcome)
             print(
                 f"{args.repo}: precheck failed for diff {diff_hash}: {names} (finding: {finding})",
                 file=sys.stderr,
@@ -1057,16 +1081,35 @@ class _PrecheckRun:
     started_wall: float
 
 
+def precheck_base(config: dict, repo: dict, state: "RepoState", cwd: str) -> str | None:
+    """The commit to compare failing prechecks with; ``None`` when off, unknown, or when the
+    installed dependencies may be the diff's own."""
+    entry = (config.get("repos") or {}).get(repo.get("base") or repo.get("name")) or {}
+    if not baseline_enabled(config.get("defaults") or {}, entry):
+        return None
+    base = read_text(state.base_file) or entry.get("base_branch") or default_base(cwd)
+    commit = merge_base(cwd, base)
+    if commit is None or moves_dependencies(changed_paths(cwd, commit)):
+        return None
+    return commit
+
+
 def _run_prechecks(
-    checks: tuple[PreReviewCheck, ...], cwd: str, state: "RepoState"
+    checks: tuple[PreReviewCheck, ...], cwd: str, state: "RepoState", base_commit: str | None
 ) -> _PrecheckRun:
-    """Run and judge the pre-review checks; nothing is written."""
+    """Run and judge the pre-review checks, and the failing ones on the base when given."""
     started_monotonic = time.monotonic()
     started_wall = time.time()
     results = run_pre_review_checks(checks, cwd)
     outcome = evaluate_prechecks(
         results, change=_candidate_change(cwd), baseline=state.test_baseline()
     )
+    if base_commit is not None and not outcome.passed:
+        state.ensure()
+        with OverlayBaseline(
+            cwd, base_commit, state.root, lambda check, where: run_pre_review_checks((check,), where)[0]
+        ) as base:
+            outcome = with_pre_existing(outcome, base.run)
     return _PrecheckRun(outcome, started_monotonic, started_wall)
 
 
@@ -1081,9 +1124,12 @@ def _record_precheck(
 ) -> PrecheckOutcome:
     """Journal a judged run and materialize its summary, warnings and findings."""
     outcome = run.outcome
+    state.precheck_hold_file.unlink(missing_ok=True)
     if verify_cfg is not None:
         _write_verify_summary(cwd, diff_hash, state, outcome, verify_cfg, run.started_wall)
-    if not outcome.passed:
+    if outcome.needs_human:
+        event_result = "blocked"
+    elif not outcome.passed:
         event_result = "fail"
     elif outcome.warnings:
         event_result = "warn"
@@ -1092,13 +1138,16 @@ def _record_precheck(
     state.record_event(
         "flow", "precheck", event_result, current, duration_ms=elapsed_ms(run.started_monotonic)
     )
-    if outcome.warnings:
+    if outcome.warnings and not outcome.needs_human:
         state.ensure()
         warning_text = _format_precheck_warnings(diff_hash, outcome)
         if verify_cfg is not None:
             warning_text = _redact_flow_text(warning_text, cwd)
         (state.inbox / f"warn-precheck-{diff_hash}.md").write_text(warning_text, encoding="utf-8")
-    if not outcome.passed:
+    if outcome.needs_human:
+        hold_text = _redact_flow_text(format_precheck_hold(diff_hash, outcome), cwd)
+        state.precheck_hold_file.write_text(hold_text, encoding="utf-8")
+    elif not outcome.passed:
         state.ensure()
         finding_text = format_precheck_finding(diff_hash, outcome)
         if verify_cfg is not None:
@@ -1115,10 +1164,18 @@ def _apply_precheck(
     *,
     current: int,
     verify_cfg: VerifyConfig | None = None,
+    base_commit: str | None = None,
 ) -> PrecheckOutcome:
     """Run, judge, journal and materialize findings for the pre-review checks."""
-    run = _run_prechecks(checks, cwd, state)
+    run = _run_prechecks(checks, cwd, state, base_commit)
     return _record_precheck(run, cwd, diff_hash, state, current=current, verify_cfg=verify_cfg)
+
+
+def precheck_report(state: RepoState, diff_hash: str, outcome: PrecheckOutcome) -> Path:
+    """Where :func:`_record_precheck` left the details of a failed ``outcome``."""
+    if outcome.needs_human:
+        return state.precheck_hold_file
+    return state.inbox / f"precheck-{diff_hash}.md"
 
 
 def cmd_precheck(args: argparse.Namespace) -> int:
@@ -1140,11 +1197,22 @@ def cmd_precheck(args: argparse.Namespace) -> int:
     state = RepoState(args.state_dir, args.repo)
     cwd = args.cwd or flow_cwd(state, repo)
     diff_hash = candidate_hash(cwd)
+    was_held = state.precheck_hold_file.exists()
     outcome = _apply_precheck(
-        checks, cwd, diff_hash, state, current=state.round(), verify_cfg=verify_cfg
+        checks,
+        cwd,
+        diff_hash,
+        state,
+        current=state.round(),
+        verify_cfg=verify_cfg,
+        base_commit=precheck_base(config, repo, state, cwd),
     )
+    if was_held and not outcome.needs_human:  # nothing left for the human: the watcher takes over
+        state.processed_file.unlink(missing_ok=True)
     for result in outcome.results:
-        if result in outcome.blocking_failures:
+        if result in outcome.pre_existing:
+            status = "fail (the base fails too)"
+        elif result in outcome.blocking_failures:
             status = "fail"
         elif result in outcome.warnings:
             status = "warn"
@@ -1153,7 +1221,7 @@ def cmd_precheck(args: argparse.Namespace) -> int:
         print(f"{result.check.name}: {status}")
     if not outcome.passed:
         names = ", ".join(result.check.name for result in outcome.blocking_failures)
-        finding = state.inbox / f"precheck-{diff_hash}.md"
+        finding = precheck_report(state, diff_hash, outcome)
         print(
             f"{args.repo}: precheck failed for diff {diff_hash}: {names} (finding: {finding})",
             file=sys.stderr,
@@ -1973,6 +2041,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
     index_dir = state.root / "index-cache"  # stat-cached index: cheap polling
     onboarding = DeveloperOnboarding(state, _harness())
+    sweep_scratch(state.root)
     log(f"watch start: worker={repo['worker']} gates={repo['gates']} debounce={debounce}s")
     missing_polls = 0
     worker_blocked_notified = False
@@ -2117,7 +2186,7 @@ def run_cycle(
         config = load_config(config_path)
         checks = pre_review_checks_for(config, repo)
         if checks:
-            run = _run_prechecks(checks, cwd, state)
+            run = _run_prechecks(checks, cwd, state, precheck_base(config, repo, state, cwd))
             # Like the gates below: a result on a tree that moved meanwhile is about no diff.
             if candidate_hash(cwd, index_dir) != diff_hash:
                 log("el diff cambió durante el precheck: se descarta y se re-revisa")
@@ -2130,6 +2199,11 @@ def run_cycle(
                 current=current,
                 verify_cfg=verify_config_for(config, repo),
             )
+            if outcome.needs_human:
+                log("precheck falla igual en la base: no gasto una ronda, aviso al humano")
+                state.processed_file.write_text(diff_hash + "\n")
+                notify_precheck_hold(state, repo, outcome)
+                return
             if not outcome.passed:
                 names = ", ".join(result.check.name for result in outcome.blocking_failures)
                 log(f"precheck falló ({names}): no se despiertan los gates, vuelve al developer")

@@ -149,6 +149,22 @@ runs against both) and adds:
   back to the developer without waking reviewers; a `warn` failure only adds a minor
   finding. Run them manually with `herdr-flow precheck <repo> [--cwd DIR] [--dry-run]`
   (exit `4` on blocking failures). Without the key nothing changes.
+- Optional `"precheck_baseline": true` (in `defaults`, or on a repo entry, which wins) tells
+  failures of the diff from failures of the environment or the base. When a required check
+  fails, the checks run again on the merge-base with the base branch. If every blocking
+  failure is the same there, the developer is not prompted and no round is spent: you get a
+  notification, the details are in `<state>/<key>/PRECHECK_BLOCKED.md`, and the `precheck`
+  event is `blocked`. Fix it and run `herdr-flow precheck <key>`: unless the base still fails
+  the same way, the watcher takes the diff again. "The same" is strict: same exit code or
+  timeout, and every line the candidate reports is also reported by the base (positions,
+  times and passing tests aside). A new error, or any doubt, goes to the developer as usual,
+  with a note on the checks the base fails too. The base runs in a throwaway bubblewrap
+  overlay on the same path, with the installed dependencies, and nothing it writes reaches
+  the checkout or its git folder. A diff that touches a dependency manifest, a lockfile, a
+  Prisma schema or a submodule is never compared, because what is installed may be its own.
+  It needs `bwrap` 0.11 or later; without it every failure goes to the developer. A failed
+  precheck takes up to twice as long. Known limit: other ignored output (a stale build) that
+  no configured check rebuilds still comes from the diff.
 - Optional `"spec": "required"` on a gate profile (`defaults.gate_profiles.qa` or
   `.review` in `flow.json`) anchors that gate to the task: when the flow was armed with
   `--task-file` and the stored task has an `## Acceptance criteria` section, the gate brief
