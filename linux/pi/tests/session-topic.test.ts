@@ -18,6 +18,8 @@ function setup({ name, userMessages = [], mode = "tui", complete }: Options = {}
 		getSessionName: () => state.name,
 		setSessionName: (value: string) => {
 			state.name = value;
+			// Pi emits this event itself, without awaiting the handlers.
+			void handlers.get("session_info_changed")?.({ type: "session_info_changed", name: value }, ctx);
 		},
 		exec: async (_command: string, args: string[]) => {
 			reports.push(args);
@@ -101,6 +103,26 @@ test("keeps a name set while the model was answering", async () => {
 	assert.equal(state.name, "Manual");
 });
 
+test("reports an automatic name to herdr", async () => {
+	const { emit, reports } = setup();
+	await emit("before_agent_start", userTurn("fix the login bug"));
+	assert.deepEqual(reports, [
+		["pane", "report-metadata", "w1:p1", "--source", "user:session-topic", "--title", "Model topic"],
+	]);
+});
+
+test("drops a naming request while another is in flight", async () => {
+	const answer = Promise.withResolvers<unknown>();
+	const { emit, state } = setup({ complete: () => answer.promise });
+	await emit("before_agent_start", userTurn("fix the login bug"));
+	await emit("before_agent_start", userTurn("something else"));
+	assert.equal(state.modelCalls, 1);
+	answer.resolve({ stopReason: "stop", content: [{ type: "text", text: "Model topic" }] });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(state.name, "Model topic");
+	assert.equal(state.modelCalls, 1);
+});
+
 test("ignores a run started by a custom message", async () => {
 	const { emit, state } = setup();
 	await emit("before_agent_start", { messageType: "custom", message: {} });
@@ -125,6 +147,7 @@ test("does nothing in headless modes", async () => {
 	const { emit, reports, state } = setup({ mode: "json", userMessages: ["fix the login bug"] });
 	await emit("session_start");
 	await emit("before_agent_start", userTurn("fix the login bug"));
+	await emit("session_info_changed", { name: "Named" });
 	await emit("session_shutdown");
 	assert.equal(state.name, undefined);
 	assert.deepEqual(reports, []);

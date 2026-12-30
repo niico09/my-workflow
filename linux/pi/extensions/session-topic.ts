@@ -85,9 +85,11 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function nameSession(ctx: ExtensionContext, submitted = ""): Promise<void> {
+		// One attempt at a time: a request that arrives meanwhile is dropped, not queued.
 		if (naming) return;
 		naming = true;
 		// Callers do not await this, and Pi exits on an unhandled rejection: nothing may escape the try.
+		// Awaited handlers need no such guard: Pi catches and reports their errors.
 		try {
 			if (pi.getSessionName()) return;
 			const prompt = firstUserMessage(ctx) || submitted;
