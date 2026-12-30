@@ -1,8 +1,8 @@
 """The prompts herdr-orq sends to the planner model.
 
 Everything the planner needs is inline (repos, commands, context digests, document
-summaries), so it can plan without exploring. Instructions are in English; the task
-bodies it writes are in the owner's language.
+summaries, the parent's goals and principles), so it can plan without exploring. Instructions
+are in English; the task bodies it writes are in the owner's language.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from herdr_kit.harness.domain.harness import Harness
+    from herdr_kit.planning.application.guidance import GuidanceDocument
     from herdr_kit.planning.domain.targets import RepoTarget
     from herdr_kit.workspace.domain.manifest import DocEntry
 
@@ -34,10 +35,12 @@ class PlanningMaterial:
     explore: bool
     suffix_stem: str
     """What every task's agent suffix starts with (ticket number or run token)."""
+    guidance: Sequence[GuidanceDocument] = ()
 
 
 PLANNING_TEMPLATES = (
     "planning.plan",
+    "planning.guidance",
     "planning.explore_tools",
     "planning.explore_none",
     "planning.prefix_given",
@@ -52,10 +55,11 @@ def planning_prompt(material: PlanningMaterial, harness: Harness) -> str:
         _repo_section(t, material.digests.get(t.key), material.branch_prefix, material.suffix_stem)
         for t in material.targets.values()
     )
+    in_full = {g.name for g in material.guidance}
     docs = "\n".join(
         f"- `{d.path}` ({d.category.value}): {d.summary}"
         for d in material.docs
-        if d.summary and d.category is not DocCategory.SECRET
+        if d.summary and d.category is not DocCategory.SECRET and d.path not in in_full
     )
     explore = harness.render(
         "planning.explore_tools" if material.explore else "planning.explore_none"
@@ -71,10 +75,23 @@ def planning_prompt(material: PlanningMaterial, harness: Harness) -> str:
         task=material.task.strip(),
         repos=repos,
         docs=docs or "- none",
+        guidance=_guidance_section(material.guidance, harness),
         max_tasks=str(MAX_TASKS),
         prefix=prefix,
         answer_schema=answer_schema(),
     )
+
+
+def _guidance_section(documents: Sequence[GuidanceDocument], harness: Harness) -> str:
+    """The guidance block with its rules, or nothing at all for a parent without it."""
+    if not documents:
+        return ""
+    rendered = "\n".join(
+        f'<document name="{d.name}"{' truncated="true"' if d.truncated else ""}>\n'
+        f"{d.text}\n</document>"
+        for d in documents
+    )
+    return "\n" + harness.render("planning.guidance", documents=rendered).rstrip("\n") + "\n"
 
 
 def repair_prompt(

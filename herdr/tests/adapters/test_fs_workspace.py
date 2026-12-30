@@ -16,6 +16,7 @@ from herdr_kit.adapters.fs_workspace import (
     GitExcludeFile,
 )
 from herdr_kit.adapters.process import ProcessResult
+from herdr_kit.planning.application.ports import DocumentUnreadableError
 from herdr_kit.workspace.application.ports import RefusedPathError, RepoLocation
 from herdr_kit.workspace.domain.manifest import ManifestFormatError, ParentManifest
 from herdr_kit.workspace.domain.signals import Manifest
@@ -287,3 +288,33 @@ def test_store_never_reads_a_digest_outside_its_folder(tmp_path: Path, path: str
     (tmp_path / "secret.md").write_text("SECRET", encoding="utf-8")
 
     assert FilesystemWorkspaceStore(tmp_path / "parent").read_digest(path) is None
+
+
+def test_store_reads_a_document_of_the_parent_up_to_a_cap(tmp_path: Path) -> None:
+    (tmp_path / "project-goals.md").write_text("goals", encoding="utf-8")
+    store = FilesystemWorkspaceStore(tmp_path)
+
+    assert store.read_document("project-goals.md", 100) == "goals"
+    assert store.read_document("project-goals.md", 3) == "goa"
+    assert store.read_document("design-principles.md", 100) is None
+
+
+@pytest.mark.parametrize("target", ["../private.md", ".env"])
+def test_store_refuses_a_document_that_leads_outside_or_to_a_secret(
+    tmp_path: Path, target: str
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (tmp_path / "private.md").write_text("SECRET", encoding="utf-8")
+    (parent / ".env").write_text("FOO=SECRET", encoding="utf-8")
+    (parent / "project-goals.md").symlink_to(target)
+
+    with pytest.raises(DocumentUnreadableError, match=r"project-goals\.md"):
+        FilesystemWorkspaceStore(parent).read_document("project-goals.md", 100)
+
+
+def test_store_reports_a_document_it_cannot_read(tmp_path: Path) -> None:
+    (tmp_path / "project-goals.md").symlink_to("project-goals.md")  # a loop
+
+    with pytest.raises(DocumentUnreadableError, match=r"project-goals\.md"):
+        FilesystemWorkspaceStore(tmp_path).read_document("project-goals.md", 100)

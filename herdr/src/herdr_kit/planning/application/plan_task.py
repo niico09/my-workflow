@@ -1,8 +1,9 @@
 """``PlanTask``: turn an owner's task into a validated plan with one agent run.
 
-The planner gets everything inline (manifest, digests, doc summaries, naming limits and
-the answer's JSON schema). Its answer is parsed (a fenced ```json block is fine),
-shape-checked with pydantic and validated with :func:`validate_plan`. An answer that
+The planner gets everything inline (manifest, digests, doc summaries, the parent's goals and
+principles, naming limits and the answer's JSON schema). Its answer is parsed
+(a fenced ```json block is fine), shape-checked with pydantic and validated with
+:func:`validate_plan`. An answer that
 fails any of the three is sent back once with its violations; a second failure raises
 :class:`PlanRejectedError`. Backend failures (:class:`AgentRunnerError`) propagate:
 falling back between backends is the runner's job, not the planner's.
@@ -19,6 +20,7 @@ from pydantic import ValidationError
 
 from herdr_kit.flow.domain.flow_key import slugify
 from herdr_kit.planning.application.answer import PlanAnswer
+from herdr_kit.planning.application.guidance import load_guidance
 from herdr_kit.planning.application.prompts import (
     PLANNING_TEMPLATES,
     PlanningMaterial,
@@ -127,6 +129,7 @@ class PlanTask:
             ManifestMissingError: no ``.herdr/manifest.json`` under the parent.
             InvalidTicketError: see :func:`branch_prefix`.
             ConfigError: herdr-flow's entry for a repo is invalid.
+            DocumentUnreadableError: the parent's goals or principles cannot be read.
         """
         manifest = self._context.load_manifest()
         if manifest is None:
@@ -183,6 +186,7 @@ class PlanTask:
             prefix,
             request.explore,
             placeholder_stem(request.ticket),
+            load_guidance(self._context),
         )
 
     def _run(self, prompt: str, explore: bool, runner: AgentRunner) -> AgentResult:

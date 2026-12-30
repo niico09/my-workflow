@@ -15,7 +15,7 @@ $repos
 <parent_documents>
 $docs
 </parent_documents>
-
+$guidance
 Rules:
 - Use only repositories marked `plannable: yes`, by their key.
 - At most $max_tasks tasks; prefer the fewest tasks that keep each PR reviewable.
@@ -32,9 +32,6 @@ Rules:
 - `touches` lists repo-relative paths or modules each task changes (`.` = whole repo).
 - Write each task `body` and `acceptance` in the same language as the owner's task;
   the body is the full brief a developer agent receives (context, steps, tests).
-- When `<parent_documents>` includes `design-principles.md` or `project-goals.md`, each
-  task must state in its `body` which project or subsystem goal it advances, and include
-  the corresponding empirical verification check in `acceptance`.
 
 Return only JSON matching this schema, no prose:
 $answer_schema

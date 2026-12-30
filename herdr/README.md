@@ -306,6 +306,15 @@ integrates the PRs locally and verifies them end to end.
   gets the manifest, the context digests and the doc summaries inline and runs without
   tools; `--explore` lets Claude read the parent read-only (secret-like files denied),
   and is ignored on `pi`, which cannot deny paths.
+- When the parent directory has a `project-goals.md` or a `design-principles.md`
+  ([goals template](docs/templates/project-goals.md),
+  [principles template](docs/templates/design-principles.md)), the planner gets them in full
+  instead of their summary: up to 16 KiB each, credentials masked, read when planning starts.
+  With goals, each task names the one it advances and, when the goal's verification command
+  runs in the task's repo, includes it as acceptance; the threshold is only required from a
+  task that can meet it alone. A file that exists but cannot be read stops the plan (exit
+  `1`). Without those files the prompt says nothing about goals. A custom harness needs the
+  `planning.guidance` template.
 - The answer is validated before it is kept: 1 to 12 tasks with unique slug ids,
   known and acyclic dependencies, only backend/frontend repos of the manifest (never QA
   or e2e-only), slash-free lowercase branches of at most 60 characters unique per repo,

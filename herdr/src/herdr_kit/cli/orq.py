@@ -135,6 +135,7 @@ from herdr_kit.planning.application.plan_task import (
     PlanRejectedError,
     PlanTask,
 )
+from herdr_kit.planning.application.ports import DocumentUnreadableError
 from herdr_kit.planning.domain.plan import PlanFormatError
 from herdr_kit.planning.domain.targets import targets_from
 from herdr_kit.planning.domain.validation import topological_order
@@ -194,6 +195,7 @@ RESUMABLE_AFTER_DOWN = frozenset(RunPhase) - {RunPhase.DONE, RunPhase.CANCELLED}
 """Commands that work on a run, and so record themselves as its holder."""
 _UNREADABLE = (RunStateFormatError, PlanFormatError, ValueError)
 _USAGE_ERRORS = (
+    DocumentUnreadableError,
     HarnessError,
     IllegalTransition,
     PlanningError,
