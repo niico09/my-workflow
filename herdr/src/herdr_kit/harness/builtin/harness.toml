@@ -9,7 +9,11 @@ version = "1"
 # planning: herdr-orq plan -> the planner model
 [templates."planning.plan"]
 file = "planning/plan.md"
-placeholders = ["explore", "task", "repos", "docs", "max_tasks", "prefix", "answer_schema"]
+placeholders = ["explore", "task", "repos", "docs", "guidance", "max_tasks", "prefix", "answer_schema"]
+
+[templates."planning.guidance"]
+file = "planning/guidance.md"
+placeholders = ["documents"]
 
 [templates."planning.explore_tools"]
 file = "planning/explore_tools.md"

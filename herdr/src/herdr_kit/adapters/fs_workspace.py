@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, cast
 
 from herdr_kit.adapters.atomic_file import write_atomic
 from herdr_kit.adapters.process import run_process
+from herdr_kit.planning.application.ports import DocumentUnreadableError
 from herdr_kit.workspace.application.ports import GitState, RefusedPathError, RepoLocation
 from herdr_kit.workspace.domain.file_policy import FileClass, classify_path
 from herdr_kit.workspace.domain.folders import FolderListing
@@ -223,7 +224,8 @@ def _read_capped(target: Path, path: str, max_bytes: int) -> str:
 
 
 class FilesystemWorkspaceStore:
-    """``<parent>/.herdr/manifest.json`` and ``<parent>/.herdr/context/<repo>.md``."""
+    """``<parent>/.herdr/manifest.json`` and ``<parent>/.herdr/context/<repo>.md``, plus the
+    parent's own documents the planner asks for by name."""
 
     def __init__(self, parent: Path) -> None:
         self._root = parent.resolve() / ".herdr"
@@ -268,6 +270,18 @@ class FilesystemWorkspaceStore:
             return target.read_text(encoding="utf-8")
         except FileNotFoundError, IsADirectoryError:
             return None
+
+    def read_document(self, name: str, max_bytes: int) -> str | None:
+        """See ``ParentContext.read_document``; a symlink is judged by the file it leads to."""
+        parent = self._root.parent
+        try:
+            target = _readable(parent, name).resolve(strict=True)
+            real = target.relative_to(parent).as_posix()
+            return _read_capped(_readable(parent, real), real, max_bytes)
+        except FileNotFoundError:
+            return None
+        except (RefusedPathError, OSError) as exc:
+            raise DocumentUnreadableError(f"cannot read {parent / name}: {exc}") from exc
 
 
 class GitExcludeFile:

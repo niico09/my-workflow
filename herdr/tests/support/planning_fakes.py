@@ -26,12 +26,17 @@ class FakeParentContext:
     digests: dict[str, str] = field(
         default_factory=lambda: {f"context/{k}.md": v for k, v in DIGESTS.items()}
     )
+    documents: dict[str, str] = field(default_factory=dict[str, str])
 
     def load_manifest(self) -> ParentManifest | None:
         return self.manifest
 
     def read_digest(self, digest_path: str) -> str | None:
         return self.digests.get(digest_path)
+
+    def read_document(self, name: str, max_bytes: int) -> str | None:
+        text = self.documents.get(name)
+        return None if text is None else text.encode()[:max_bytes].decode(errors="replace")
 
 
 @dataclass

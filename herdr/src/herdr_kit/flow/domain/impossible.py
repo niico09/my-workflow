@@ -17,6 +17,9 @@ _ASSIGNMENT = re.compile(
     r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|AUTH)"
     r"[A-Z0-9_]*)\s*[=:]\s*\S+"
 )
+_ENV_CREDENTIAL = re.compile(
+    r"\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY))=(?![$<\"']*[$<])\S{6,}"
+)
 _KNOWN_TOKENS = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}"
     r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
@@ -34,6 +37,15 @@ def mask_secrets(text: str) -> str:
     text = _ASSIGNMENT.sub(rf"\1={MASK}", text)
     text = _KNOWN_TOKENS.sub(MASK, text)
     return _OPAQUE.sub(lambda match: _mask_opaque(match, text), text)
+
+
+def mask_credentials(text: str) -> str:
+    """Replace only unmistakable credentials: known token shapes, private keys and
+    ``API_TOKEN=value`` assignments. For text a model must copy as written, where
+    :func:`mask_secrets` would also hide long paths, thresholds and harmless variables."""
+    text = _PRIVATE_KEY.sub(MASK, text)
+    text = _ENV_CREDENTIAL.sub(rf"\1={MASK}", text)
+    return _KNOWN_TOKENS.sub(MASK, text)
 
 
 def _mask_opaque(match: re.Match[str], text: str) -> str:
