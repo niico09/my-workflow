@@ -238,6 +238,13 @@ runs against both) and adds:
   before ready, clean worktree on close, no permission escalation, command and token budget),
   against public synthetic cases and your own local ones, and exits `14` on a failure. See
   [evals/README.md](evals/README.md#trace-evals-herdr-orq-eval-traces).
+- `herdr-orq eval-dataset build --repo OWNER/REPO [--repo-path PATH] [--since YYYY-MM-DD] [--limit N] [--clean-ratio R] [--holdout 0.2] --out evals/local/<repo>.jsonl`
+  mines merged fix/revert PRs (read-only via `gh` + local `git blame`), traces each bug back to
+  the PR that introduced it, pairs comparable clean PRs to measure false positives, assigns a
+  deterministic `work`/`holdout` split, redacts secrets, and writes a local gitignored JSONL
+  dataset. `herdr-orq eval-skill-ab` scores those cases at the root-cause level (recall,
+  precision, grouped FP/clean PR, separate diagnosis vs suggested-fix grades, and per-split
+  breakdown) and logs the metrics to LangSmith when `--langsmith-dataset` is passed.
 - `herdr-orq label-reviews` and `herdr-orq eval-reviews` label review cases and score the
   gates against them, optionally with an OpenCode judge. See [evals/README.md](evals/README.md).
   `herdr-orq report --with-reverts [--reverts-repo OWNER/REPO]` adds the revert rate: of the

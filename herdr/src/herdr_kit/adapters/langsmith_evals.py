@@ -17,6 +17,7 @@ from herdr_kit.adapters.langsmith_traces import (
     resolve_langsmith_settings,
 )
 from herdr_kit.evals.application.ports import ExperimentRunSummary
+from herdr_kit.evals.domain.root_cause_scoring import score_case_root_causes
 from herdr_kit.verification.domain.secrets import redact
 
 if TYPE_CHECKING:
@@ -78,16 +79,31 @@ def _redact_case_inputs(case: ReviewCase, secrets: frozenset[str]) -> dict[str, 
 
 
 def _redact_case_reference(case: ReviewCase, secrets: frozenset[str]) -> dict[str, object]:
-    why = redact(case.label.why, secrets) if secrets else case.label.why
+    def clean(text: str) -> str:
+        return redact(text, secrets) if secrets else text
+
     return {
         "expected_verdict": case.label.verdict,
         "label_status": case.label.label_status,
         "recorded_matches_label": case.recorded_matches_label,
-        "why": why,
+        "why": clean(case.label.why),
+        "is_clean_pr": case.label.verdict == "pass" and not case.root_causes,
+        "root_causes": [
+            {
+                "id": rc.id,
+                "summary": clean(rc.summary),
+                "spans": [
+                    {"file": s.file, "start_line": s.start_line, "end_line": s.end_line}
+                    for s in rc.spans
+                ],
+            }
+            for rc in case.root_causes
+        ],
     }
 
 
 def _result_output(result: CaseResult) -> dict[str, object]:
+    rc = score_case_root_causes(result)
     return {
         "case_id": result.case.id,
         "majority_passed": result.majority_passed,
@@ -98,6 +114,12 @@ def _result_output(result: CaseResult) -> dict[str, object]:
             q_id: result.majority_answer(q_id)
             for q_id in sorted({k for r in result.runs for k in r.answers})
         },
+        "root_cause_matched": len(rc.matched_root_cause_ids),
+        "root_cause_total": rc.total_root_causes,
+        "fp_groups": len(rc.false_positive_groups),
+        "is_clean_pr": rc.is_clean_pr,
+        "diagnosis_correct": rc.diagnosis_correct,
+        "suggested_fix_valid": rc.suggested_fix_valid,
     }
 
 
@@ -122,6 +144,68 @@ def _eval_agreed_with_label(
     if passed is None or expected_match is None:
         return {"key": "agreed_with_label", "score": 0.0}
     return {"key": "agreed_with_label", "score": 1.0 if passed == expected_match else 0.0}
+
+
+def _eval_root_cause_recall(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs, reference_outputs
+    matched = outputs.get("root_cause_matched")
+    total = outputs.get("root_cause_total")
+    if not isinstance(matched, int) or not isinstance(total, int) or total == 0:
+        return {"key": "root_cause_recall", "score": None}
+    return {"key": "root_cause_recall", "score": round(matched / total, 4)}
+
+
+def _eval_root_cause_precision(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs, reference_outputs
+    matched = outputs.get("root_cause_matched")
+    fp = outputs.get("fp_groups")
+    if not isinstance(matched, int) or not isinstance(fp, int) or (matched + fp) == 0:
+        return {"key": "root_cause_precision", "score": None}
+    return {"key": "root_cause_precision", "score": round(matched / (matched + fp), 4)}
+
+
+def _eval_clean_pr_fp(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs, reference_outputs
+    if outputs.get("is_clean_pr") is not True:
+        return {"key": "clean_pr_fp_groups", "score": None}
+    fp = outputs.get("fp_groups")
+    return {"key": "clean_pr_fp_groups", "score": float(fp) if isinstance(fp, int) else 0.0}
+
+
+def _eval_diagnosis_correct(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs, reference_outputs
+    val = outputs.get("diagnosis_correct")
+    if not isinstance(val, bool):
+        return {"key": "diagnosis_correct", "score": None}
+    return {"key": "diagnosis_correct", "score": 1.0 if val else 0.0}
+
+
+def _eval_suggested_fix_valid(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs, reference_outputs
+    val = outputs.get("suggested_fix_valid")
+    if not isinstance(val, bool):
+        return {"key": "suggested_fix_valid", "score": None}
+    return {"key": "suggested_fix_valid", "score": 1.0 if val else 0.0}
 
 
 class LangSmithExperimentTracker:
@@ -202,6 +286,7 @@ class LangSmithExperimentTracker:
             case_id = str(inputs.get("case_id", ""))
             return by_id.get(case_id, {"case_id": case_id, "majority_passed": None})
 
+        rc_metrics = report.root_cause_metrics
         exp_metadata: dict[str, object] = {
             "herdr_variant": variant,
             "herdr_project": project,
@@ -209,12 +294,27 @@ class LangSmithExperimentTracker:
             "model": report.model,
             "split": report.split,
             "runs_per_case": report.runs_per_case,
+            "root_cause_recall": rc_metrics.recall.rate,
+            "root_cause_precision": rc_metrics.precision.rate,
+            "fp_per_clean_pr": rc_metrics.fp_per_clean_pr,
+            "diagnosis_correct": rc_metrics.diagnosis_correct.rate,
+            "suggested_fix_valid": rc_metrics.suggested_fix_valid.rate,
             **(dict(metadata) if metadata else {}),
         }
+        evaluators: list[Callable[..., object]] = [_eval_judge_passed, _eval_agreed_with_label]
+        has_rc_dataset = any(
+            res.case.root_causes or "clean-pr" in res.case.tags for res in report.results
+        )
+        if has_rc_dataset:
+            evaluators.extend(
+                [_eval_root_cause_recall, _eval_root_cause_precision, _eval_clean_pr_fp]
+            )
+        if rc_metrics.diagnosis_correct.of or rc_metrics.suggested_fix_valid.of:
+            evaluators.extend([_eval_diagnosis_correct, _eval_suggested_fix_valid])
         exp_results = client.evaluate(
             target,
             data=dataset_name,
-            evaluators=[_eval_judge_passed, _eval_agreed_with_label],
+            evaluators=evaluators,
             experiment_prefix=experiment_prefix,
             metadata=exp_metadata,
         )

@@ -100,6 +100,7 @@ from herdr_kit.cli.orq_drain_patterns import (
     add_drain_patterns_parser,
     run_drain_patterns,
 )
+from herdr_kit.cli.orq_eval_dataset import add_eval_dataset_parser, run_eval_dataset
 from herdr_kit.cli.orq_evals import (
     add_eval_ab_parser,
     add_eval_parser,
@@ -369,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_label_parser(commands)
     add_eval_parser(commands)
     add_eval_ab_parser(commands)
+    add_eval_dataset_parser(commands)
     add_eval_traces_parser(commands)
 
     plan_threads = commands.add_parser(
@@ -964,6 +966,7 @@ _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "label-reviews": lambda command: run_label(command.args),
     "eval-reviews": lambda command: run_eval(command.args),
     "eval-skill-ab": lambda command: run_eval_ab(command.args, environ=command.deps.environ),
+    "eval-dataset": lambda command: run_eval_dataset(command.args, environ=command.deps.environ),
     "eval-traces": lambda command: run_eval_traces(command.args),
     "plan": _plan,
     "run": _run,

@@ -36,6 +36,25 @@ class _Model(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class LineSpan(_Model):
+    """One file and inclusive 1-based line range in the reviewed diff."""
+
+    file: str = Field(min_length=1)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+
+
+class RootCause(_Model):
+    """One ground-truth bug root cause derived from a later fix or revert PR."""
+
+    id: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    spans: tuple[LineSpan, ...] = ()
+    fix_pr: int | None = None
+    fix_commit: str | None = None
+    fix_url: str | None = None
+
+
 class ReviewInput(_Model):
     diff_stat: str
     diff_excerpt: str
@@ -69,6 +88,12 @@ class ReviewCase(_Model):
     tags: tuple[str, ...] = ()
     reverted: bool | None = None
     """Whether the delivered change was later reverted; ``None`` when nobody checked."""
+    repo: str | None = None
+    """Repository ``OWNER/REPO`` when mined from real pull requests."""
+    pr_number: int | None = None
+    """Pull request number of the reviewed diff when mined from a repository."""
+    root_causes: tuple[RootCause, ...] = ()
+    """Ground-truth root causes (empty for clean PRs or cases without span ground truth)."""
     input: ReviewInput
     review: RecordedReview
     label: Label

@@ -199,8 +199,7 @@ def parse_events(stdout: str) -> Reply:
     return Reply(text, tokens_in, tokens_out, cost)
 
 
-def parse_answers(text: str, questions: Sequence[JudgeQuestion]) -> dict[str, Verdict]:
-    """The answers object, demanding pass or fail for every question and nothing else."""
+def _parse_json_object(text: str) -> dict[str, object]:
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         raise JudgeError("the judge answered without a JSON object")
@@ -210,7 +209,24 @@ def parse_answers(text: str, questions: Sequence[JudgeQuestion]) -> dict[str, Ve
         raise JudgeError(f"the judge's JSON does not parse: {exc}") from exc
     if not isinstance(document, dict):
         raise JudgeError("the judge's JSON is not an object")
-    answers = cast("dict[str, object]", document).get("answers")
+    return cast("dict[str, object]", document)
+
+
+def parse_optional_grades(text: str) -> tuple[bool | None, bool | None]:
+    """Read optional diagnosis_correct and suggested_fix_valid booleans if present."""
+    document = _parse_json_object(text)
+    diag = document.get("diagnosis_correct")
+    fix = document.get("suggested_fix_valid")
+    return (
+        diag if isinstance(diag, bool) else None,
+        fix if isinstance(fix, bool) else None,
+    )
+
+
+def parse_answers(text: str, questions: Sequence[JudgeQuestion]) -> dict[str, Verdict]:
+    """The answers object, demanding pass or fail for every question and nothing else."""
+    document = _parse_json_object(text)
+    answers = document.get("answers")
     if not isinstance(answers, dict):
         raise JudgeError("the judge's JSON has no answers object")
     answers = cast("dict[str, object]", answers)
@@ -275,6 +291,7 @@ class OpenCodeJudge:
             cost = _add(cost, reply.cost_usd)
             try:
                 answers = parse_answers(reply.text, questions)
+                diagnosis_correct, suggested_fix_valid = parse_optional_grades(reply.text)
             except JudgeError as exc:
                 last_error = str(exc)
                 continue
@@ -284,6 +301,8 @@ class OpenCodeJudge:
                 input_tokens=None if tokens_in is None else int(tokens_in),
                 output_tokens=None if tokens_out is None else int(tokens_out),
                 cost_usd=cost,
+                diagnosis_correct=diagnosis_correct,
+                suggested_fix_valid=suggested_fix_valid,
             )
         raise JudgeError(f"no valid answer after {_ATTEMPTS} attempts: {last_error}")
 

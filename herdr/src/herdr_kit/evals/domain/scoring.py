@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
     from herdr_kit.evals.domain.judge import JudgeQuestion, JudgeVerdict
     from herdr_kit.evals.domain.review_case import ReviewCase
+    from herdr_kit.evals.domain.root_cause_scoring import RootCauseMetrics
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +172,12 @@ class EvalReport:
             "cost_usd": _sum([run.cost_usd for run in runs]),
         }
 
+    @property
+    def root_cause_metrics(self) -> RootCauseMetrics:
+        from herdr_kit.evals.domain.root_cause_scoring import score_root_causes  # noqa: PLC0415
+
+        return score_root_causes(self.results)
+
     def to_document(self) -> dict[str, object]:
         return {
             "judge": self.judge,
@@ -197,5 +204,6 @@ class EvalReport:
             else round(self.mean_duration_ms),
             "total_duration_ms": self.total_duration_ms,
             **self.usage(),
+            "root_cause": self.root_cause_metrics.to_document(),
             "results": [result.to_document() for result in self.results],
         }

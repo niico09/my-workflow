@@ -69,6 +69,12 @@ class JudgeVerdict:
     cost_usd: float | None = None
     """Only what the backend reported; never computed from a price list."""
     extra: Mapping[str, str] = field(default_factory=dict[str, str])
+    diagnosis_correct: bool | None = None
+    """Optional separate grade: whether the review correctly diagnosed the root cause."""
+    suggested_fix_valid: bool | None = None
+    """Optional separate grade: whether the suggested fix is valid (separate from diagnosis)."""
+    findings: tuple[str, ...] = ()
+    """Optional findings emitted in this run; falls back to recorded findings when empty."""
 
     @property
     def passed(self) -> bool:
