@@ -70,6 +70,14 @@ from herdr_kit.adapters.git_workspace import GitCliWorkspace
 from herdr_kit.adapters.git_worktree_guard import GitWorktreeInspector
 from herdr_kit.adapters.herdr_cli import HerdrCli
 from herdr_kit.adapters.herdr_flow_gateway import HerdrFlowGateway, locate_herdr_flow
+from herdr_kit.adapters.langgraph_planner import (
+    LangGraphPlanner,
+    LangGraphUnavailableError,
+    default_checkpoint_db_path,
+    list_plan_threads,
+    prune_plan_threads,
+    stable_thread_id,
+)
 from herdr_kit.adapters.node_test_analyzer import NodeE2eTestAnalyzer
 from herdr_kit.adapters.node_tools import NodeDependencies, NodeE2eExecutor
 from herdr_kit.adapters.pi_cli_runner import PiCliRunner
@@ -92,7 +100,14 @@ from herdr_kit.cli.orq_drain_patterns import (
     add_drain_patterns_parser,
     run_drain_patterns,
 )
-from herdr_kit.cli.orq_evals import add_eval_parser, add_label_parser, run_eval, run_label
+from herdr_kit.cli.orq_evals import (
+    add_eval_ab_parser,
+    add_eval_parser,
+    add_label_parser,
+    run_eval,
+    run_eval_ab,
+    run_label,
+)
 from herdr_kit.cli.orq_failures import add_failures_parser, run_failures
 from herdr_kit.cli.orq_gate import add_gate_parser, run_gate
 from herdr_kit.cli.orq_progress import PROGRESS_COMMANDS, stderr_progress
@@ -131,6 +146,7 @@ from herdr_kit.orchestration.domain.run import (
 )
 from herdr_kit.orchestration.domain.schedule import TaskStatus
 from herdr_kit.planning.application.plan_task import (
+    Planner,
     PlanningError,
     PlanRejectedError,
     PlanTask,
@@ -352,7 +368,28 @@ def build_parser() -> argparse.ArgumentParser:
     add_traces_parser(commands)
     add_label_parser(commands)
     add_eval_parser(commands)
+    add_eval_ab_parser(commands)
     add_eval_traces_parser(commands)
+
+    plan_threads = commands.add_parser(
+        "plan-threads",
+        help="list or prune persisted LangGraph plan checkpoint threads in SQLite",
+    )
+    plan_threads.add_argument(
+        "--checkpoint-db",
+        default=None,
+        help="SQLite path (default $XDG_STATE_HOME/herdr/plan-checkpoints.sqlite)",
+    )
+    plan_threads.add_argument("--prune", action="store_true", help="delete stored threads")
+    plan_threads.add_argument("--thread-id", default=None, help="prune only this thread id")
+    plan_threads.add_argument(
+        "--keep",
+        type=int,
+        default=None,
+        help="when pruning without --thread-id, keep the N most recent threads",
+    )
+    plan_threads.add_argument("--json", action="store_true", help="print JSON output")
+    plan_threads.set_defaults(parent=".")
 
     listing = commands.add_parser("list", help="list the parent's runs, oldest first")
     _parent_option(listing)
@@ -468,6 +505,32 @@ def _planning_options(parser: argparse.ArgumentParser) -> None:
         help="harness directory (harness.toml + templates); default: $HERDR_HARNESS, "
         "else the bundled one",
     )
+    parser.add_argument(
+        "--engine",
+        choices=("default", "langgraph"),
+        default="default",
+        help="planning engine (default: default; opt-in prototype: langgraph)",
+    )
+    parser.add_argument(
+        "--checkpoint-db",
+        default=None,
+        help=(
+            "SQLite path for LangGraph plan checkpoints "
+            "(default $XDG_STATE_HOME/herdr/plan-checkpoints.sqlite)"
+        ),
+    )
+    parser.add_argument(
+        "--thread-id",
+        default=None,
+        help=(
+            "LangGraph checkpoint thread id (default: derived stably from parent, ticket and task)"
+        ),
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume an interrupted LangGraph plan from its latest SQLite checkpoint",
+    )
 
 
 def main(argv: list[str] | None = None, deps: OrqDependencies | None = None) -> int:
@@ -529,7 +592,7 @@ def _execute(command: _Command, claims: _Claims) -> int:
         )
     except RunHeldError as exc:
         return _fail(f"{exc}; stop it with `{PROG} down <run-id>`", EXIT_LOCKED)
-    except _USAGE_ERRORS as exc:
+    except (*_USAGE_ERRORS, LangGraphUnavailableError) as exc:
         return _fail(str(exc))
 
 
@@ -547,9 +610,28 @@ class _Command:
 
     def plan_run(self) -> PlanRun:
         config = self.deps.load_config(self.args.config)
-        planner = PlanTask(
+        base_planner = PlanTask(
             FilesystemWorkspaceStore(self.parent), config, str(self.parent), self.harness()
         )
+        planner: Planner = base_planner
+        if getattr(self.args, "engine", "default") == "langgraph":
+            raw_db = getattr(self.args, "checkpoint_db", None)
+            db_path = Path(raw_db).expanduser() if raw_db else None
+            tid = getattr(self.args, "thread_id", None)
+            if tid is None and hasattr(self.args, "task"):
+                tid = stable_thread_id(
+                    self.args.task,
+                    ticket=getattr(self.args, "ticket", None),
+                    parent_dir=str(self.parent),
+                )
+            planner = LangGraphPlanner(
+                base_planner,
+                environ=self.deps.environ,
+                config=config,
+                checkpoint_db=db_path,
+                thread_id=tid,
+                resume=bool(getattr(self.args, "resume", False)),
+            )
         return PlanRun(
             self.store,
             planner,
@@ -761,6 +843,41 @@ def _report(command: _Command) -> int:
     return run_report(command.store, command.args, environ=command.deps.environ)
 
 
+def _plan_threads(command: _Command) -> int:
+    args = command.args
+    db_path = (
+        Path(args.checkpoint_db).expanduser()
+        if args.checkpoint_db
+        else default_checkpoint_db_path(command.deps.environ)
+    )
+    if args.prune:
+        deleted = prune_plan_threads(db_path, thread_id=args.thread_id, keep_latest=args.keep)
+        if args.json:
+            print(json.dumps({"db": str(db_path), "deleted": deleted}, indent=2))
+        else:
+            print(f"pruned {deleted} thread(s) from {db_path}")
+        return EXIT_OK
+    threads = list_plan_threads(db_path)
+    if args.json:
+        print(
+            json.dumps(
+                {"db": str(db_path), "threads": [t.to_document() for t in threads]},
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    if not threads:
+        print(f"no checkpointed plan threads in {db_path}")
+        return EXIT_OK
+    for info in threads:
+        nxt = ",".join(info.next_nodes) or "-"
+        print(
+            f"{info.thread_id}  checkpoints={info.checkpoints}  "
+            f"status={info.status or '-'}  next={nxt}"
+        )
+    return EXIT_OK
+
+
 def _list(command: _Command) -> int:
     store = command.store
     for run_id in store.list_ids():
@@ -846,6 +963,7 @@ _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "traces": lambda command: run_traces(command.args),
     "label-reviews": lambda command: run_label(command.args),
     "eval-reviews": lambda command: run_eval(command.args),
+    "eval-skill-ab": lambda command: run_eval_ab(command.args, environ=command.deps.environ),
     "eval-traces": lambda command: run_eval_traces(command.args),
     "plan": _plan,
     "run": _run,
@@ -853,6 +971,7 @@ _COMMANDS: dict[str, Callable[[_Command], int]] = {
     "verify": _verify,
     "show": _show,
     "list": _list,
+    "plan-threads": _plan_threads,
 }
 
 

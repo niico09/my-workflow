@@ -5,9 +5,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from herdr_kit.adapters.otel_traces import build_exporter, export_traces
+from herdr_kit.adapters.otel_traces import TraceExportError, build_exporter, export_traces
 from herdr_kit.flow.domain.events import FlowEvent
 from herdr_kit.flow.domain.traces import trace_of
 
@@ -34,3 +35,18 @@ def test_spans_keep_their_times_attributes_and_root() -> None:
 def test_an_unknown_exporter_is_refused() -> None:
     with pytest.raises(ValueError, match="unknown exporter"):
         build_exporter("zipkin", "http://x")
+
+
+def test_export_traces_raises_when_exporter_returns_failure() -> None:
+    class _FailingExporter(SpanExporter):
+        def export(self, spans: object) -> SpanExportResult:
+            return SpanExportResult.FAILURE
+
+        def shutdown(self) -> None:
+            return None
+
+    trace = trace_of("demo@fail", [FlowEvent(AT, "owner", "arm", "ok")])
+    assert trace is not None
+
+    with pytest.raises(TraceExportError, match="failure"):
+        export_traces([trace], _FailingExporter())

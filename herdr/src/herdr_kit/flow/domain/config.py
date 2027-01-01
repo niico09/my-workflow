@@ -46,6 +46,16 @@ def _is_positive_int(value: object, minimum: int) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class LangSmithConfig:
+    """Optional ``defaults.langsmith`` settings in ``flow.json`` (never holds an API key)."""
+
+    enabled: bool = False
+    project: str | None = None
+    endpoint: str | None = None
+    workspace_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RepoSettings:
     """The validated per-repo settings every flow over that repo shares."""
 
@@ -103,6 +113,44 @@ class FlowConfig:
         if not _is_positive_int(value, 1):
             raise ConfigError("defaults: 'max_parallel' must be an integer >= 1")
         return cast("int", value)
+
+    @property
+    def langsmith(self) -> LangSmithConfig:
+        """Optional ``defaults.langsmith`` block (disabled when absent).
+
+        Raises:
+            ConfigError: malformed fields or an ``api_key`` stored in ``flow.json``.
+        """
+        raw = self.defaults.get("langsmith")
+        if raw is None:
+            return LangSmithConfig()
+        entry = _as_object(raw)
+        if entry is None:
+            raise ConfigError("defaults.langsmith: expected a JSON object")
+        if "api_key" in entry:
+            raise ConfigError(
+                "defaults.langsmith: do not store 'api_key' in flow.json; set LANGSMITH_API_KEY"
+            )
+        enabled = entry.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ConfigError("defaults.langsmith: 'enabled' must be a boolean")
+        project = entry.get("project")
+        if project is not None and (not isinstance(project, str) or not project.strip()):
+            raise ConfigError("defaults.langsmith: 'project' must be a non-empty string")
+        endpoint = entry.get("endpoint")
+        if endpoint is not None and (not isinstance(endpoint, str) or not endpoint.strip()):
+            raise ConfigError("defaults.langsmith: 'endpoint' must be a non-empty string")
+        workspace_id = entry.get("workspace_id")
+        if workspace_id is not None and (
+            not isinstance(workspace_id, str) or not workspace_id.strip()
+        ):
+            raise ConfigError("defaults.langsmith: 'workspace_id' must be a non-empty string")
+        return LangSmithConfig(
+            enabled=enabled,
+            project=project.strip() if isinstance(project, str) else None,
+            endpoint=endpoint.strip() if isinstance(endpoint, str) else None,
+            workspace_id=workspace_id.strip() if isinstance(workspace_id, str) else None,
+        )
 
     @property
     def parents(self) -> JsonObject:

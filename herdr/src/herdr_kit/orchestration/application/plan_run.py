@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from herdr_kit.orchestration.application.ports import RunStore
-    from herdr_kit.planning.application.plan_task import PlanOutcome, PlanTask, PreparedPlanning
+    from herdr_kit.planning.application.plan_task import Planner, PlanOutcome, PreparedPlanning
     from herdr_kit.shared.agent_fallback import BackendSwitch
     from herdr_kit.shared.ports.agent_runner import AgentResult, AgentRunner
     from herdr_kit.shared.ports.clock import WallClock
@@ -63,7 +63,7 @@ class PlanRun:
     def __init__(  # noqa: PLR0913 (ports and settings of one use case)
         self,
         store: RunStore,
-        planner: PlanTask,
+        planner: Planner,
         runners: RunnerFactory,
         notifier: Notifier,
         clock: WallClock,

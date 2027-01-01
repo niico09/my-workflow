@@ -25,6 +25,7 @@ The key is used verbatim as a relative path, so a key with ``/`` nests directori
 from __future__ import annotations
 
 import fcntl
+import os
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -34,6 +35,8 @@ from herdr_kit.flow.domain.events import FlowEvent, parse_log
 if TYPE_CHECKING:
     from pathlib import Path
     from typing import TextIO
+
+    from herdr_kit.shared.ports.flow_state import FlowTraceSink
 
 
 def _read_stripped(path: Path) -> str | None:
@@ -46,8 +49,10 @@ def _read_stripped(path: Path) -> str | None:
 class FilesystemFlowState:
     """State of one flow key; implements :class:`~herdr_kit.shared.ports.flow_state.FlowState`."""
 
-    def __init__(self, root: Path, name: str) -> None:
+    def __init__(self, root: Path, name: str, *, trace_sink: FlowTraceSink | None = None) -> None:
+        self.name = name
         self.root = root / name
+        self._trace_sink = trace_sink
         self.inbox = self.root / "inbox"
         self.archive = self.root / "archive"
         self.round_file = self.root / "round"
@@ -72,6 +77,7 @@ class FilesystemFlowState:
         self.task_file = self.root / "task.md"
         self.implementation_notes_file = self.root / "implementation-notes.md"
         self.agent_suffix_file = self.root / "agent_suffix"
+        self.langsmith_cursor_file = self.root / "langsmith_cursor"
 
     def record_event(  # noqa: PLR0913 (one keyword per optional metadata field)
         self,
@@ -104,6 +110,26 @@ class FilesystemFlowState:
             with self.events_file.open("a", encoding="utf-8") as handle:
                 handle.write(event.to_line() + "\n")
         except OSError:
+            return
+        self._notify_trace_sink()
+
+    def _notify_trace_sink(self) -> None:
+        sink = self._trace_sink
+        if sink is None:
+            if not os.environ.get("LANGSMITH_API_KEY", "").strip():
+                return
+            try:
+                from herdr_kit.adapters.langsmith_traces import (  # noqa: PLC0415 (optional dep)
+                    default_live_sink,
+                )
+            except ImportError:
+                return
+            sink = default_live_sink()
+            if sink is None:
+                return
+        try:
+            sink.on_event_recorded(self.name, self.root)
+        except Exception:  # noqa: BLE001 (best-effort sink must never break flow)
             return
 
     def events(self) -> list[FlowEvent]:

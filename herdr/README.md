@@ -707,3 +707,48 @@ The characterization suite never touches real state: it points `--config`, `--st
 - Arize Phoenix: https://arize.com/docs/phoenix and its configuration (`PHOENIX_HOST`): https://arize.com/docs/phoenix/self-hosting/configuration
 - OpenCode CLI: https://opencode.ai/docs/cli/
 - The idea behind timing, outcome evals and traces (radar note): https://x.com/gregisenberg/status/2128546860163879229
+## Optional: LangSmith (Observability & A/B Evals) and LangGraph Plan Engine
+
+Both integrations are **opt-in** and live in optional dependency groups so the base install stays lightweight:
+
+```bash
+uv sync --group langsmith   # OTLP/HTTP trace export + A/B skill eval datasets/experiments
+uv sync --group langgraph   # opt-in LangGraph engine + SQLite checkpointer for `herdr-orq plan`
+```
+
+### LangSmith tracing (live & batch) and A/B skill evals
+
+Activation requires `LANGSMITH_API_KEY` in your environment (without it, every LangSmith hook is a silent no-op). Never put API keys in `flow.json`; secrets in span attributes and uploaded review cases are redacted before export.
+
+- **Environment variables:** `LANGSMITH_API_KEY` (required), `LANGSMITH_PROJECT` (default `herdr-flow`), `LANGSMITH_ENDPOINT` (default `https://api.smith.langchain.com`), `LANGSMITH_TRACING=true|false`.
+- **Optional `flow.json` defaults:** `defaults.langsmith: {"enabled": true, "project": "herdr-flow"}` (no `api_key` allowed).
+- **Live export from `herdr-flow`:** when `LANGSMITH_API_KEY` is set and either `defaults.langsmith.enabled: true` or `LANGSMITH_TRACING=true`, every `herdr-flow` stage (`arm`, `precheck`, `gate`, `verdict`, `drain`, `delivery`) exports only new spans incrementally using a persisted `langsmith_cursor` and deterministic OTel trace/span IDs (best-effort with 2 s timeout; network errors log once to stderr and never block the flow).
+- **Batch export of existing flow traces (OTel -> LangSmith OTLP/HTTP):**
+  ```bash
+  LANGSMITH_API_KEY=... herdr-orq traces --exporter langsmith --project herdr-flow
+  ```
+- **A/B evaluate a review `SKILL.md` change (baseline vs candidate):**
+  ```bash
+  LANGSMITH_API_KEY=... herdr-orq eval-skill-ab \
+    --dataset evals/local/reviews.jsonl \
+    --skills-dir ~/.agents/skills \
+    --candidate-skills-dir /tmp/edited-skills \
+    --skill review-correctness \
+    --langsmith-dataset herdr-review-correctness-ab
+  ```
+
+### Opt-in LangGraph engine with persistent SQLite checkpoints for `herdr-orq plan`
+
+Runs the planning loop (`invoke_agent -> validate_plan -> build_repair`) on a LangGraph `StateGraph` backed by `SqliteSaver` (`$XDG_STATE_HOME/herdr/plan-checkpoints.sqlite`, overridable via `--checkpoint-db` or `HERDR_PLAN_CHECKPOINT_DB`) while still calling the existing CLI runners (Claude CLI / `pi` fallback). Persisted state is JSON-safe and secret-redacted. If `LANGSMITH_API_KEY` is set, each run also emits redacted OTel spans to LangSmith.
+
+```bash
+# Run with persistent SQLite checkpoints (thread id derived stably from parent/ticket/task)
+herdr-orq plan --engine langgraph "Add favorites endpoint and UI"
+
+# Resume an interrupted plan from its last checkpoint without repeating completed nodes
+herdr-orq plan --engine langgraph --resume "Add favorites endpoint and UI"
+
+# List or prune persisted checkpoint threads
+herdr-orq plan-threads
+herdr-orq plan-threads --prune --keep 10
+```

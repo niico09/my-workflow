@@ -7,7 +7,10 @@ Split by consumer: :class:`FlowProgress` is the read side a waiter polls,
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class FlowProgress(Protocol):
@@ -82,3 +85,9 @@ class FlowStateStore(Protocol):
     def for_key(self, key: str) -> FlowState:
         """The state of flow ``key`` (it may not exist on disk yet)."""
         ...
+
+
+class FlowTraceSink(Protocol):
+    """Optional best-effort sink notified after a flow appends an event to ``events.jsonl``."""
+
+    def on_event_recorded(self, flow_key: str, state_root: Path) -> None: ...

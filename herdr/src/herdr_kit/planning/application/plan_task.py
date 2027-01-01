@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic import ValidationError
 
@@ -102,6 +102,19 @@ class PlanOutcome:
     attempts: int
 
 
+class Planner(Protocol):
+    """Port for planning engines (default :class:`PlanTask` or opt-in adapters like LangGraph)."""
+
+    @property
+    def harness_id(self) -> str: ...
+
+    def prepare(self, request: PlanRequest) -> PreparedPlanning: ...
+
+    def plan(self, request: PlanRequest, runner: AgentRunner) -> PlanOutcome: ...
+
+    def run(self, prepared: PreparedPlanning, runner: AgentRunner) -> PlanOutcome: ...
+
+
 class PlanTask:
     def __init__(
         self,
@@ -155,16 +168,30 @@ class PlanTask:
         current = prepared.prompt
         violations: tuple[str, ...] = ()
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            result = self._run(current, prepared.explore, runner)
+            result = self.invoke_runner(current, prepared.explore, runner)
             try:
-                answer = _parse(result).to_plan(prepared.branch_prefix)
-                plan = validate_plan(answer, prepared.targets, ticket=prepared.ticket)
+                plan = self.parse_and_validate(result, prepared)
             except PlanInvalid as exc:
                 violations = exc.violations
             else:
                 return PlanOutcome(plan, result.backend, attempt)
-            current = repair_prompt(self._harness, prepared.prompt, result.text, violations)
+            current = self.build_repair_prompt(prepared, result.text, violations)
         raise PlanRejectedError(violations)
+
+    def invoke_runner(self, prompt: str, explore: bool, runner: AgentRunner) -> AgentResult:
+        """Invoke ``runner`` with the same path-deny / fallback policy as default planning."""
+        return self._run(prompt, explore, runner)
+
+    def parse_and_validate(self, result: AgentResult, prepared: PreparedPlanning) -> Plan:
+        """Parse and validate an agent's plan answer; raises :class:`PlanInvalid`."""
+        answer = _parse(result).to_plan(prepared.branch_prefix)
+        return validate_plan(answer, prepared.targets, ticket=prepared.ticket)
+
+    def build_repair_prompt(
+        self, prepared: PreparedPlanning, raw_text: str, violations: tuple[str, ...]
+    ) -> str:
+        """Render the repair prompt after a :class:`PlanInvalid` answer."""
+        return repair_prompt(self._harness, prepared.prompt, raw_text, violations)
 
     def _material(
         self,

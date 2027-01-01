@@ -1,0 +1,227 @@
+"""Optional LangSmith dataset & A/B experiment adapter for review-skill evals.
+
+Uses the ``langsmith`` Python SDK (optional ``langsmith`` dependency group) lazily so the
+core package and CLI run without it. Without ``LANGSMITH_API_KEY`` (or when tracing is
+disabled), :class:`LangSmithExperimentTracker` is a silent no-op.
+
+All uploaded diffs, findings, and labels pass through
+:mod:`herdr_kit.verification.domain.secrets` before leaving the machine.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol, cast
+
+from herdr_kit.adapters.langsmith_traces import (
+    collect_secret_values,
+    resolve_langsmith_settings,
+)
+from herdr_kit.evals.application.ports import ExperimentRunSummary
+from herdr_kit.verification.domain.secrets import redact
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+
+    from herdr_kit.evals.domain.review_case import ReviewCase
+    from herdr_kit.evals.domain.scoring import CaseResult, EvalReport
+    from herdr_kit.flow.domain.config import FlowConfig, LangSmithConfig
+
+
+class LangSmithUnavailableError(RuntimeError):
+    """The ``langsmith`` package is not installed in this environment."""
+
+
+class _LangSmithClient(Protocol):
+    """Minimal subset of ``langsmith.Client`` used by this adapter (easy to mock)."""
+
+    def has_dataset(self, *, dataset_name: str) -> bool: ...
+
+    def create_dataset(self, dataset_name: str, *, description: str | None = None) -> object: ...
+
+    def read_dataset(self, *, dataset_name: str) -> object: ...
+
+    def list_examples(self, *, dataset_name: str) -> Iterable[object]: ...
+
+    def create_examples(
+        self,
+        *,
+        inputs: Sequence[Mapping[str, object]],
+        outputs: Sequence[Mapping[str, object]],
+        dataset_name: str,
+    ) -> object: ...
+
+    def evaluate(
+        self,
+        target: Callable[[dict[str, object]], dict[str, object]],
+        /,
+        *,
+        data: str,
+        evaluators: Sequence[Callable[..., object]],
+        experiment_prefix: str,
+        metadata: dict[str, object] | None = None,
+    ) -> object: ...
+
+
+def _redact_case_inputs(case: ReviewCase, secrets: frozenset[str]) -> dict[str, object]:
+    def clean(text: str) -> str:
+        return redact(text, secrets) if secrets else text
+
+    return {
+        "case_id": case.id,
+        "role": case.role,
+        "skill": case.skill,
+        "diff_stat": clean(case.input.diff_stat),
+        "diff_excerpt": clean(case.input.diff_excerpt),
+        "findings": [clean(item) for item in case.review.findings],
+        "recorded_verdict": case.review.verdict,
+    }
+
+
+def _redact_case_reference(case: ReviewCase, secrets: frozenset[str]) -> dict[str, object]:
+    why = redact(case.label.why, secrets) if secrets else case.label.why
+    return {
+        "expected_verdict": case.label.verdict,
+        "label_status": case.label.label_status,
+        "recorded_matches_label": case.recorded_matches_label,
+        "why": why,
+    }
+
+
+def _result_output(result: CaseResult) -> dict[str, object]:
+    return {
+        "case_id": result.case.id,
+        "majority_passed": result.majority_passed,
+        "consistent": result.consistent,
+        "runs": len(result.runs),
+        "errors": len(result.errors),
+        "question_majority": {
+            q_id: result.majority_answer(q_id)
+            for q_id in sorted({k for r in result.runs for k in r.answers})
+        },
+    }
+
+
+def _eval_judge_passed(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs, reference_outputs
+    passed = outputs.get("majority_passed")
+    return {"key": "judge_passed", "score": 1.0 if passed is True else 0.0}
+
+
+def _eval_agreed_with_label(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs
+    passed = outputs.get("majority_passed")
+    expected_match = reference_outputs.get("recorded_matches_label")
+    if passed is None or expected_match is None:
+        return {"key": "agreed_with_label", "score": 0.0}
+    return {"key": "agreed_with_label", "score": 1.0 if passed == expected_match else 0.0}
+
+
+class LangSmithExperimentTracker:
+    """Uploads review cases to a LangSmith dataset and records A/B eval experiments."""
+
+    def __init__(
+        self,
+        environ: Mapping[str, str],
+        *,
+        config: FlowConfig | LangSmithConfig | None = None,
+        client: _LangSmithClient | None = None,
+        extra_secrets: Iterable[str] = (),
+    ) -> None:
+        self._environ = environ
+        self._config = config
+        self._injected_client = client
+        self._extra_secrets = tuple(extra_secrets)
+
+    def _build_client(self) -> tuple[_LangSmithClient, str] | None:
+        settings = resolve_langsmith_settings(self._environ, self._config)
+        if settings is None:
+            return None
+        if self._injected_client is not None:
+            return self._injected_client, settings.project
+        try:
+            from langsmith import Client  # noqa: PLC0415 (optional dependency)
+        except ImportError as exc:
+            raise LangSmithUnavailableError(
+                "langsmith is not installed: run `uv sync --group langsmith`"
+            ) from exc
+        client = Client(
+            api_key=settings.api_key,
+            api_url=settings.endpoint,
+            workspace_id=settings.workspace_id,
+        )
+        return cast("_LangSmithClient", client), settings.project
+
+    def record_experiment(
+        self,
+        *,
+        dataset_name: str,
+        experiment_prefix: str,
+        variant: str,
+        report: EvalReport,
+        metadata: Mapping[str, object] | None = None,
+    ) -> ExperimentRunSummary | None:
+        built = self._build_client()
+        if built is None:
+            return None
+        client, project = built
+        secrets = collect_secret_values(self._environ, self._extra_secrets)
+
+        if not client.has_dataset(dataset_name=dataset_name):
+            client.create_dataset(
+                dataset_name,
+                description="herdr-kit review skill evaluation dataset (redacted)",
+            )
+
+        existing = list(client.list_examples(dataset_name=dataset_name))
+        existing_ids: set[str] = set()
+        for ex in existing:
+            raw_inputs = getattr(ex, "inputs", None)
+            if isinstance(raw_inputs, dict):
+                case_id_val = cast("dict[str, object]", raw_inputs).get("case_id")
+                if isinstance(case_id_val, str):
+                    existing_ids.add(case_id_val)
+        new_cases = [res.case for res in report.results if res.case.id not in existing_ids]
+        if new_cases:
+            client.create_examples(
+                inputs=[_redact_case_inputs(c, secrets) for c in new_cases],
+                outputs=[_redact_case_reference(c, secrets) for c in new_cases],
+                dataset_name=dataset_name,
+            )
+
+        by_id = {res.case.id: _result_output(res) for res in report.results}
+
+        def target(inputs: dict[str, object]) -> dict[str, object]:
+            case_id = str(inputs.get("case_id", ""))
+            return by_id.get(case_id, {"case_id": case_id, "majority_passed": None})
+
+        exp_metadata: dict[str, object] = {
+            "herdr_variant": variant,
+            "herdr_project": project,
+            "judge": report.judge,
+            "model": report.model,
+            "split": report.split,
+            "runs_per_case": report.runs_per_case,
+            **(dict(metadata) if metadata else {}),
+        }
+        exp_results = client.evaluate(
+            target,
+            data=dataset_name,
+            evaluators=[_eval_judge_passed, _eval_agreed_with_label],
+            experiment_prefix=experiment_prefix,
+            metadata=exp_metadata,
+        )
+        exp_name = getattr(exp_results, "experiment_name", None) or experiment_prefix
+        return ExperimentRunSummary(
+            dataset_name=dataset_name,
+            experiment_name=str(exp_name),
+            variant=variant,
+            examples=len(report.results),
+        )

@@ -13,6 +13,7 @@ owner turns one into ``confirmed``::
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,15 +24,16 @@ from herdr_kit.adapters.review_case_file import JsonlCaseStore
 from herdr_kit.cli.exit_codes import EXIT_OK, EXIT_USAGE
 from herdr_kit.evals.application.labels import LabelCases, UnknownCaseError
 from herdr_kit.evals.application.run_review_eval import SPLITS, RunReviewEval
+from herdr_kit.evals.domain.ab_compare import compare_ab, format_ab_summary
 from herdr_kit.evals.domain.judge import QUESTION_IDS
 from herdr_kit.evals.domain.review_case import CaseFormatError
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from herdr_kit.cli.orq_report import SubParsers
-    from herdr_kit.evals.application.ports import Judge
+    from herdr_kit.evals.application.ports import ExperimentTracker, Judge
     from herdr_kit.evals.domain.review_case import ReviewCase, Verdict
     from herdr_kit.evals.domain.scoring import EvalReport
 
@@ -208,3 +210,155 @@ def _judge(args: argparse.Namespace) -> Judge | None:
     if args.judge == "none":
         return None
     return OpenCodeJudge(args.model or DEFAULT_MODEL, timeout_seconds=args.timeout)
+
+
+def add_eval_ab_parser(commands: SubParsers) -> None:
+    ab = commands.add_parser(
+        "eval-skill-ab",
+        help="run an A/B evaluation comparing a baseline vs edited review SKILL.md",
+    )
+    ab.add_argument("--dataset", required=True, help="a review cases JSONL file")
+    ab.add_argument(
+        "--skills-dir",
+        default=str(Path.home() / ".agents/skills"),
+        help="baseline skills directory (default ~/.agents/skills)",
+    )
+    ab.add_argument(
+        "--candidate-skills-dir",
+        required=True,
+        help="directory containing the edited SKILL.md variant to compare",
+    )
+    ab.add_argument("--skill", help="filter cases to one skill name (e.g. review-correctness)")
+    ab.add_argument("--split", choices=SPLITS, default="work", help="default: work")
+    ab.add_argument("--runs", type=int, default=3, help="judge runs per case (default: 3)")
+    ab.add_argument(
+        "--judge",
+        choices=("opencode", "none"),
+        default="opencode",
+        help="default: opencode",
+    )
+    ab.add_argument("--model", help="the judge's model (default: the adapter's)")
+    ab.add_argument("--timeout", type=float, default=180.0, help="seconds per judge run")
+    ab.add_argument("--limit", type=int, help="only the first N cases of the split")
+    ab.add_argument(
+        "--langsmith-dataset",
+        default=None,
+        help="optional LangSmith dataset name to upload cases & log baseline/candidate experiments",
+    )
+    ab.add_argument("--out", help="write the full A/B comparison JSON into this directory")
+    ab.add_argument("--json", action="store_true", help="print the A/B comparison as JSON")
+    ab.set_defaults(parent=".")
+
+
+def _record_ab_experiments(  # noqa: PLR0913 (CLI wiring)
+    dataset_name: str,
+    baseline_report: EvalReport,
+    candidate_report: EvalReport,
+    *,
+    skill_filter: str | None,
+    tracker: ExperimentTracker | None,
+    environ: Mapping[str, str] | None,
+) -> list[dict[str, object]]:
+    active_tracker = tracker
+    if active_tracker is None:
+        from herdr_kit.adapters.langsmith_evals import (  # noqa: PLC0415 (optional dependency)
+            LangSmithExperimentTracker,
+        )
+
+        active_tracker = LangSmithExperimentTracker(os.environ if environ is None else environ)
+    experiments: list[dict[str, object]] = []
+    for variant_name, rep in (("baseline", baseline_report), ("candidate", candidate_report)):
+        summary = active_tracker.record_experiment(
+            dataset_name=dataset_name,
+            experiment_prefix=f"{dataset_name}-{variant_name}",
+            variant=variant_name,
+            report=rep,
+            metadata={"skill_filter": skill_filter},
+        )
+        if summary is not None:
+            experiments.append(summary.to_document())
+    return experiments
+
+
+def run_eval_ab(
+    args: argparse.Namespace,
+    *,
+    judge: Judge | None = None,
+    tracker: ExperimentTracker | None = None,
+    environ: Mapping[str, str] | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    if args.runs < 1:
+        print("herdr-orq: --runs must be at least 1", file=sys.stderr)
+        return EXIT_USAGE
+    if args.limit is not None and args.limit < 1:
+        print("herdr-orq: --limit must be at least 1", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        cases = JsonlCaseStore(Path(args.dataset)).load()
+    except (OSError, CaseFormatError) as exc:
+        print(f"herdr-orq: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.skill:
+        cases = [c for c in cases if c.skill == args.skill]
+    if not cases:
+        print("herdr-orq: no matching review cases in dataset", file=sys.stderr)
+        return EXIT_USAGE
+
+    chosen_judge = judge if judge is not None else _judge(args)
+    chosen_cases = [c for c in cases if args.split in {"all", c.split}][: args.limit]
+    baseline_report = RunReviewEval(
+        chosen_judge,
+        runs=args.runs,
+        skills=skill_reader(Path(args.skills_dir).expanduser()),
+    ).run(chosen_cases, split=args.split)
+    candidate_report = RunReviewEval(
+        chosen_judge,
+        runs=args.runs,
+        skills=skill_reader(Path(args.candidate_skills_dir).expanduser()),
+    ).run(chosen_cases, split=args.split)
+
+    comparison = compare_ab(
+        baseline_report,
+        candidate_report,
+        baseline_label=str(Path(args.skills_dir).name or "baseline"),
+        candidate_label=str(Path(args.candidate_skills_dir).name or "candidate"),
+    )
+
+    experiments: list[dict[str, object]] = []
+    if args.langsmith_dataset:
+        try:
+            experiments = _record_ab_experiments(
+                args.langsmith_dataset,
+                baseline_report,
+                candidate_report,
+                skill_filter=args.skill,
+                tracker=tracker,
+                environ=environ,
+            )
+        except RuntimeError as exc:
+            print(f"herdr-orq: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+
+    doc = comparison.to_document()
+    if experiments:
+        doc["langsmith_experiments"] = experiments
+
+    if args.out:
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        (out_dir / f"review-ab-{stamp}.json").write_text(
+            json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    if args.json:
+        out(json.dumps(doc, indent=2, ensure_ascii=False))
+    else:
+        out(format_ab_summary(comparison))
+        for exp in experiments:
+            out(
+                f"  langsmith      : {exp['variant']} -> {exp['experiment_name']} "
+                f"(dataset {exp['dataset_name']}, {exp['examples']} examples)"
+            )
+    return EXIT_OK
