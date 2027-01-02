@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -27,13 +28,19 @@ from herdr_kit.cli.exit_codes import EXIT_OK, EXIT_USAGE
 from herdr_kit.cli.orq_traces import state_root
 from herdr_kit.orchestration.domain.drain_patterns import (
     DEFAULT_MIN_COUNT,
+    DEFAULT_MIN_ROUNDS,
+    AdmissionCriteria,
     ArchivedFinding,
+    DrainPattern,
     DrainPatternsReport,
+    EvidenceCheck,
     Registry,
     RegistryEntry,
+    evaluate_admission,
     hide_resolved,
     mine_drain_patterns,
     parse_archived_finding,
+    parse_evidence,
     parse_registry,
     render_registry,
 )
@@ -45,6 +52,7 @@ if TYPE_CHECKING:
 
 REGISTRY_ENV = "HERDR_DRAIN_PATTERNS_REGISTRY"
 GH_TIMEOUT_S = 60.0
+EVIDENCE_TIMEOUT_S = 60.0
 
 
 def add_drain_patterns_parser(commands: SubParsers) -> None:
@@ -96,6 +104,50 @@ def add_drain_patterns_parser(commands: SubParsers) -> None:
         metavar="REF",
         help="with --promote: the rule, test or check the pattern became",
     )
+    parser.add_argument(
+        "--evidence-cmd",
+        default=None,
+        metavar="CMD",
+        help="with --promote: deterministic check failing without fix and passing with fix",
+    )
+    parser.add_argument(
+        "--without-fix-dir",
+        default=None,
+        metavar="DIR",
+        help="with --promote --evidence-cmd: directory without the fix (check must fail)",
+    )
+    parser.add_argument(
+        "--with-fix-dir",
+        default=None,
+        metavar="DIR",
+        help="with --promote --evidence-cmd: directory with the fix (check must pass)",
+    )
+    parser.add_argument(
+        "--baseline-dir",
+        default=None,
+        metavar="DIR",
+        help="with --promote --evidence-cmd: optional baseline directory (must pass with 0 FP)",
+    )
+    parser.add_argument(
+        "--evidence-json",
+        default=None,
+        metavar="FILE",
+        help="with --promote: JSON file with pre-recorded executable evidence",
+    )
+    parser.add_argument(
+        "--min-rounds",
+        type=_positive,
+        default=DEFAULT_MIN_ROUNDS,
+        metavar="N",
+        help=f"with --promote: minimum distinct rounds/flows (default {DEFAULT_MIN_ROUNDS})",
+    )
+    parser.add_argument(
+        "--evidence-timeout",
+        type=float,
+        default=EVIDENCE_TIMEOUT_S,
+        metavar="SEC",
+        help=f"with --promote --evidence-cmd: timeout in seconds (default {EVIDENCE_TIMEOUT_S:g})",
+    )
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     parser.set_defaults(parent=".")
 
@@ -112,7 +164,7 @@ def run_drain_patterns(
     registry = _read_registry(registry_path)
 
     if args.promote is not None or args.dismiss is not None:
-        return _record(args, registry_path, registry, out)
+        return _record(args, root, registry_path, registry, out)
     if args.target is not None:
         print("herdr-orq drain-patterns: --target only applies with --promote", file=sys.stderr)
         return EXIT_USAGE
@@ -140,6 +192,7 @@ def run_drain_patterns(
 
 def _record(
     args: argparse.Namespace,
+    root: Path,
     registry_path: Path,
     registry: Registry,
     out: Callable[[str], None],
@@ -148,11 +201,59 @@ def _record(
         print("herdr-orq drain-patterns: --target only applies with --promote", file=sys.stderr)
         return EXIT_USAGE
     if args.promote is not None:
-        pattern_id: str = args.promote
-        registry[pattern_id] = RegistryEntry(status="promoted", target=args.target)
-    else:
-        pattern_id = str(args.dismiss)
-        registry[pattern_id] = RegistryEntry(status="dismissed")
+        return _promote_with_evidence(args, root, registry_path, registry, out)
+    pattern_id = str(args.dismiss)
+    registry[pattern_id] = RegistryEntry(status="dismissed")
+    return _save_registry_and_report(registry_path, registry, pattern_id, out, EXIT_OK)
+
+
+def _promote_with_evidence(
+    args: argparse.Namespace,
+    root: Path,
+    registry_path: Path,
+    registry: Registry,
+    out: Callable[[str], None],
+) -> int:
+    pattern_id: str = args.promote
+    evidence, load_error = _collect_evidence(args)
+    if load_error is not None:
+        registry[pattern_id] = RegistryEntry(
+            status="rejected",
+            target=args.target,
+            rejection_reasons=(load_error,),
+        )
+        return _save_registry_and_report(registry_path, registry, pattern_id, out, EXIT_USAGE)
+
+    pattern = _find_pattern(root, pattern_id, flow=args.flow)
+    criteria = AdmissionCriteria(
+        min_occurrences=args.min,
+        min_rounds=args.min_rounds,
+    )
+    decision = evaluate_admission(evidence, criteria=criteria, pattern=pattern)
+    if not decision.admitted:
+        registry[pattern_id] = RegistryEntry(
+            status="rejected",
+            target=args.target,
+            evidence=evidence,
+            rejection_reasons=decision.reasons,
+        )
+        return _save_registry_and_report(registry_path, registry, pattern_id, out, EXIT_USAGE)
+
+    registry[pattern_id] = RegistryEntry(
+        status="promoted",
+        target=args.target,
+        evidence=evidence,
+    )
+    return _save_registry_and_report(registry_path, registry, pattern_id, out, EXIT_OK)
+
+
+def _save_registry_and_report(
+    registry_path: Path,
+    registry: Registry,
+    pattern_id: str,
+    out: Callable[[str], None],
+    exit_code: int,
+) -> int:
     try:
         registry_path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(registry_path, render_registry(registry))
@@ -161,8 +262,120 @@ def _record(
         return EXIT_USAGE
     entry = registry[pattern_id]
     target = f" -> {entry.target}" if entry.target else ""
-    out(f"herdr-orq drain-patterns: {pattern_id} {entry.status}{target} ({registry_path})")
-    return EXIT_OK
+    if entry.status == "rejected":
+        reasons = "; ".join(entry.rejection_reasons) or "admission criteria not met"
+        out(f"herdr-orq drain-patterns: {pattern_id} rejected{target}: {reasons} ({registry_path})")
+    else:
+        out(f"herdr-orq drain-patterns: {pattern_id} {entry.status}{target} ({registry_path})")
+    return exit_code
+
+
+def _find_pattern(root: Path, pattern_id: str, *, flow: str | None) -> DrainPattern | None:
+    findings = load_archived_findings(root, flow=flow)
+    if not findings:
+        return None
+    report = mine_drain_patterns(findings, min_count=1)
+    for pattern in report.patterns:
+        if pattern.pattern_id == pattern_id:
+            return pattern
+    return None
+
+
+def _collect_evidence(args: argparse.Namespace) -> tuple[EvidenceCheck | None, str | None]:
+    evidence_json = getattr(args, "evidence_json", None)
+    evidence_cmd = getattr(args, "evidence_cmd", None)
+    if evidence_json and evidence_cmd:
+        return None, "provide either --evidence-json or --evidence-cmd, not both"
+    if evidence_json:
+        return _collect_evidence_json(str(evidence_json))
+    if not evidence_cmd:
+        return None, None
+    return _collect_evidence_cmd(args, str(evidence_cmd))
+
+
+def _collect_evidence_json(path_str: str) -> tuple[EvidenceCheck | None, str | None]:
+    try:
+        raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read --evidence-json {path_str}: {exc}"
+    parsed = parse_evidence(raw)
+    if parsed is None:
+        return None, f"invalid evidence payload in {path_str}"
+    return parsed, None
+
+
+def _collect_evidence_cmd(
+    args: argparse.Namespace, evidence_cmd: str
+) -> tuple[EvidenceCheck | None, str | None]:
+    without_dir = getattr(args, "without_fix_dir", None)
+    with_dir = getattr(args, "with_fix_dir", None)
+    if not without_dir or not with_dir:
+        return None, "--evidence-cmd requires both --without-fix-dir and --with-fix-dir"
+    try:
+        argv = shlex.split(evidence_cmd)
+    except ValueError as exc:
+        return None, f"invalid --evidence-cmd quoting: {exc}"
+    if not argv:
+        return None, "--evidence-cmd cannot be empty"
+    timeout_s = float(getattr(args, "evidence_timeout", EVIDENCE_TIMEOUT_S))
+    baseline_raw = getattr(args, "baseline_dir", None)
+    return _execute_evidence_runs(
+        evidence_cmd,
+        argv,
+        (Path(without_dir), Path(with_dir), Path(baseline_raw) if baseline_raw else None),
+        timeout_s,
+    )
+
+
+def _execute_evidence_runs(
+    evidence_cmd: str,
+    argv: list[str],
+    dirs: tuple[Path, Path, Path | None],
+    timeout_s: float,
+) -> tuple[EvidenceCheck | None, str | None]:
+    without_dir, with_dir, baseline_dir = dirs
+    rc_without, err_without = _run_check_in_dir(argv, without_dir, timeout_s)
+    if err_without is not None:
+        return None, f"without-fix check error: {err_without}"
+    rc_with, err_with = _run_check_in_dir(argv, with_dir, timeout_s)
+    if err_with is not None:
+        return None, f"with-fix check error: {err_with}"
+    baseline_fp = 0
+    if baseline_dir is not None:
+        rc_base, err_base = _run_check_in_dir(argv, baseline_dir, timeout_s)
+        if err_base is not None:
+            return None, f"baseline check error: {err_base}"
+        baseline_fp = 0 if rc_base == 0 else 1
+    return (
+        EvidenceCheck(
+            command=evidence_cmd,
+            failed_without_fix=(rc_without != 0),
+            passed_with_fix=(rc_with == 0),
+            deterministic=True,
+            baseline_false_positives=baseline_fp,
+            exit_code_without_fix=rc_without,
+            exit_code_with_fix=rc_with,
+        ),
+        None,
+    )
+
+
+def _run_check_in_dir(argv: list[str], cwd: Path, timeout_s: float) -> tuple[int, str | None]:
+    if not cwd.is_dir():
+        return -1, f"directory not found: {cwd}"
+    try:
+        proc = subprocess.run(  # noqa: S603 (argv split explicitly, no shell)
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return -1, str(exc)
+    return proc.returncode, None
 
 
 def _registry_path(args: argparse.Namespace, root: Path, env: Mapping[str, str]) -> Path:
@@ -300,6 +513,11 @@ def render_drain_patterns(report: DrainPatternsReport, *, flow: str | None = Non
             f"    promote {pattern.suggestion.kind}: {pattern.suggestion.rule_hint} "
             f"- {pattern.suggestion.rationale}",
         ]
+    if report.rejected:
+        lines.append(f"rejected ({len(report.rejected)}):")
+        for pid, entry in report.rejected:
+            reasons = "; ".join(entry.rejection_reasons) or "admission criteria not met"
+            lines.append(f"  {pid}: {reasons}")
     return "\n".join(lines)
 
 

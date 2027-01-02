@@ -128,6 +128,14 @@ from herdr_kit.flow.domain.implementation_notes import read_implementation_notes
 from herdr_kit.flow.domain.impossible import CapReport, mask_secrets, render_impossible
 from herdr_kit.flow.domain.scope_check import out_of_scope, parse_touches, scope_warning
 from herdr_kit.flow.domain.spec_check import format_criteria, parse_acceptance_criteria
+from herdr_kit.flow.domain.test_integrity import (
+    DEFAULT_TEST_INTEGRITY_SEVERITY,
+    TestIntegritySeverity,
+    analyze_test_integrity_diff,
+    integrity_check_as_precheck,
+    parse_test_integrity_severity,
+    render_test_integrity_report,
+)
 from herdr_kit.flow.domain.tests_gate import (
     MAX_OUTPUT_CHARS,
     Change,
@@ -825,7 +833,10 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     def briefs_now() -> list[tuple[str, str]]:
         return [
-            (role, build_brief(repo, role, current, profiles.get(role), cwd, diff_hash, state=state))
+            (
+                role,
+                build_brief(repo, role, current, profiles.get(role), cwd, diff_hash, state=state),
+            )
             for role in roles
         ]
 
@@ -939,6 +950,9 @@ def pre_review_checks_for(config: dict, repo: dict) -> tuple[PreReviewCheck, ...
     verify_cfg = parse_verify_config(entry)
     if verify_cfg is not None:
         checks += (verify_as_precheck(verify_cfg),)
+    ti_sev = parse_test_integrity_severity(entry)
+    if ti_sev is not None and not any(c.name == "test-integrity" for c in checks):
+        checks += (integrity_check_as_precheck(ti_sev),)
     return checks
 
 
@@ -1107,7 +1121,10 @@ def _run_prechecks(
     if base_commit is not None and not outcome.passed:
         state.ensure()
         with OverlayBaseline(
-            cwd, base_commit, state.root, lambda check, where: run_pre_review_checks((check,), where)[0]
+            cwd,
+            base_commit,
+            state.root,
+            lambda check, where: run_pre_review_checks((check,), where)[0],
         ) as base:
             outcome = with_pre_existing(outcome, base.run)
     return _PrecheckRun(outcome, started_monotonic, started_wall)
@@ -1176,6 +1193,35 @@ def precheck_report(state: RepoState, diff_hash: str, outcome: PrecheckOutcome) 
     if outcome.needs_human:
         return state.precheck_hold_file
     return state.inbox / f"precheck-{diff_hash}.md"
+
+
+def cmd_check_tests(args: argparse.Namespace) -> int:
+    """Run the deterministic test-integrity check against the git diff."""
+    cwd = Path(args.cwd).expanduser() if args.cwd else Path.cwd()
+    base_ref = args.base or "HEAD"
+    proc = subprocess.run(
+        ["git", "diff", base_ref],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"git diff {base_ref} exited {proc.returncode}"
+        print(f"herdr-flow check-tests: {detail}", file=sys.stderr)
+        return EXIT_USAGE
+    severity: TestIntegritySeverity = "required" if args.severity == "required" else "warn"
+    report = analyze_test_integrity_diff(
+        proc.stdout,
+        severity=severity,
+        justification_text=args.justification or "",
+    )
+    if args.json:
+        print(json.dumps(report.to_document(), indent=1, ensure_ascii=False))
+    else:
+        print(render_test_integrity_report(report))
+    return EXIT_OK if report.passed else 1
 
 
 def cmd_precheck(args: argparse.Namespace) -> int:
@@ -3114,6 +3160,28 @@ def build_parser() -> argparse.ArgumentParser:
     precheck.add_argument("--cwd", help="checkout to check (default: the flow's checkout)")
     precheck.add_argument("--dry-run", action="store_true", help="list checks, run nothing")
     precheck.set_defaults(func=cmd_precheck)
+
+    check_tests = sub.add_parser(
+        "check-tests",
+        help="deterministic guard against deleted, skipped, or weakened tests in the diff",
+    )
+    check_tests.add_argument(
+        "--base", default="HEAD", help="git base ref to diff against (default: HEAD)"
+    )
+    check_tests.add_argument(
+        "--severity",
+        choices=("warn", "required"),
+        default=DEFAULT_TEST_INTEGRITY_SEVERITY,
+        help="warn (exit 0) or required (exit 1 on findings); default: warn",
+    )
+    check_tests.add_argument(
+        "--justification",
+        default="",
+        help="optional justification note (e.g. PR description) for intentional test updates",
+    )
+    check_tests.add_argument("--cwd", default=None, help="git checkout directory (default: cwd)")
+    check_tests.add_argument("--json", action="store_true", help="print JSON report")
+    check_tests.set_defaults(func=cmd_check_tests)
 
     verdict = sub.add_parser("verdict", help="a gate records pass/fail for one diff hash")
     verdict.add_argument("repo")

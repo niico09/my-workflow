@@ -10,10 +10,29 @@ if TYPE_CHECKING:
 
     from herdr_kit.evals.domain.dataset_builder import BlameHit, MergedPR
     from herdr_kit.evals.domain.judge import JudgeQuestion, JudgeVerdict
+    from herdr_kit.evals.domain.live_review import LiveReviewOutput
     from herdr_kit.evals.domain.review_case import ReviewCase
     from herdr_kit.evals.domain.scoring import EvalReport
 
 type Redactor = Callable[[str], str]
+
+
+class LiveReviewerError(RuntimeError):
+    """A live review run did not produce a usable structured review."""
+
+    def __init__(self, message: str, *, timed_out: bool = False) -> None:
+        super().__init__(message)
+        self.timed_out = timed_out
+
+
+class LiveReviewer(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def model(self) -> str | None: ...
+
+    def review(self, case: ReviewCase, skill: str | None) -> LiveReviewOutput: ...
 
 
 class JudgeError(RuntimeError):

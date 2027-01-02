@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from herdr_kit.evals.domain.judge import JudgeQuestion, JudgeVerdict
-    from herdr_kit.evals.domain.review_case import ReviewCase
+    from herdr_kit.evals.domain.review_case import ReviewCase, Verdict
     from herdr_kit.evals.domain.root_cause_scoring import RootCauseMetrics
 
 
@@ -54,6 +54,17 @@ class CaseResult:
             return None
         return len({run.passed for run in self.runs}) == 1
 
+    @property
+    def majority_live_verdict(self) -> Verdict | None:
+        verdicts = [run.live_verdict for run in self.runs if run.live_verdict is not None]
+        if not verdicts:
+            return None
+        passes = verdicts.count("pass")
+        fails = verdicts.count("fail")
+        if passes == fails:
+            return None
+        return "pass" if passes > fails else "fail"
+
     def majority_answer(self, question_id: str) -> str | None:
         answers = [run.answers.get(question_id) for run in self.runs]
         passes = answers.count("pass")
@@ -71,6 +82,7 @@ class CaseResult:
             "judge_passed": [run.passed for run in self.runs],
             "answers": [dict(run.answers) for run in self.runs],
             "duration_ms": [run.duration_ms for run in self.runs],
+            "live_verdict": self.majority_live_verdict,
             "errors": list(self.errors),
         }
 
@@ -173,6 +185,26 @@ class EvalReport:
         }
 
     @property
+    def errored_cases(self) -> int:
+        return sum(bool(r.errors) and not r.runs for r in self.results)
+
+    @property
+    def timed_out_cases(self) -> int:
+        from herdr_kit.evals.domain.root_cause_scoring import is_timeout_error  # noqa: PLC0415
+
+        return sum(
+            bool(r.errors) and not r.runs and any(is_timeout_error(e) for e in r.errors)
+            for r in self.results
+        )
+
+    @property
+    def live_verdict_accuracy(self) -> Ratio:
+        """Live reviewer verdict equals case label, over completed live-reviewed cases only."""
+        scored = [r for r in self.results if r.majority_live_verdict is not None]
+        hits = sum(r.majority_live_verdict == r.case.label.verdict for r in scored)
+        return Ratio(hits, len(scored))
+
+    @property
     def root_cause_metrics(self) -> RootCauseMetrics:
         from herdr_kit.evals.domain.root_cause_scoring import score_root_causes  # noqa: PLC0415
 
@@ -204,6 +236,9 @@ class EvalReport:
             else round(self.mean_duration_ms),
             "total_duration_ms": self.total_duration_ms,
             **self.usage(),
+            "errored_cases": self.errored_cases,
+            "timed_out_cases": self.timed_out_cases,
+            "live_verdict_accuracy": self.live_verdict_accuracy.to_document(),
             "root_cause": self.root_cause_metrics.to_document(),
             "results": [result.to_document() for result in self.results],
         }

@@ -104,6 +104,8 @@ class RootCauseMetrics:
     diagnosis_correct: Ratio
     suggested_fix_valid: Ratio
     case_scores: tuple[CaseRootCauseScore, ...]
+    errored_cases: int = 0
+    timed_out_cases: int = 0
 
     @property
     def fp_per_clean_pr(self) -> float | None:
@@ -123,6 +125,8 @@ class RootCauseMetrics:
             "fp_per_clean_pr": self.fp_per_clean_pr,
             "diagnosis_correct": self.diagnosis_correct.to_document(),
             "suggested_fix_valid": self.suggested_fix_valid.to_document(),
+            "errored_cases": self.errored_cases,
+            "timed_out_cases": self.timed_out_cases,
             "case_scores": [s.to_document() for s in self.case_scores],
         }
 
@@ -329,14 +333,34 @@ def score_case_root_causes(
     )
 
 
+def is_timeout_error(error_message: str) -> bool:
+    lower = error_message.lower()
+    return "timed out" in lower or "timeout" in lower
+
+
 def score_root_causes(
     results: Sequence[CaseResult], *, line_tolerance: int = DEFAULT_LINE_TOLERANCE
 ) -> RootCauseMetrics:
-    """Aggregate root-cause recall, precision, clean-PR FP rate, diagnosis and fix grades."""
+    """Aggregate root-cause recall, precision, clean-PR FP rate, diagnosis and fix grades.
+
+    Cases that failed with errors and produced no valid runs are counted apart in
+    ``errored_cases`` / ``timed_out_cases`` rather than dragged into denominators as zeros.
+    """
     from herdr_kit.evals.domain.scoring import Ratio  # noqa: PLC0415 (avoid cycle)
 
+    errored_cases = 0
+    timed_out_cases = 0
+    valid_results: list[CaseResult] = []
+    for result in results:
+        if result.errors and not result.runs:
+            errored_cases += 1
+            if any(is_timeout_error(err) for err in result.errors):
+                timed_out_cases += 1
+            continue
+        valid_results.append(result)
+
     scores = tuple(
-        score_case_root_causes(result, line_tolerance=line_tolerance) for result in results
+        score_case_root_causes(result, line_tolerance=line_tolerance) for result in valid_results
     )
     total_rc = sum(s.total_root_causes for s in scores)
     detected_rc = sum(len(s.matched_root_cause_ids) for s in scores)
@@ -360,4 +384,6 @@ def score_root_causes(
         diagnosis_correct=Ratio(sum(diag_known), len(diag_known)),
         suggested_fix_valid=Ratio(sum(fix_known), len(fix_known)),
         case_scores=scores,
+        errored_cases=errored_cases,
+        timed_out_cases=timed_out_cases,
     )

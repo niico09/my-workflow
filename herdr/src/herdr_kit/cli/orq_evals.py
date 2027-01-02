@@ -20,12 +20,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from herdr_kit.adapters.opencode_judge import DEFAULT_MODEL, OpenCodeJudge, skill_reader
+from herdr_kit.adapters.opencode_reviewer import (
+    DEFAULT_REVIEW_TIMEOUT_SECONDS,
+    OpenCodeLiveReviewer,
+)
 from herdr_kit.adapters.review_case_file import JsonlCaseStore
 from herdr_kit.cli.exit_codes import EXIT_OK, EXIT_USAGE
 from herdr_kit.evals.application.labels import LabelCases, UnknownCaseError
+from herdr_kit.evals.application.run_live_review_eval import RunLiveReviewEval
 from herdr_kit.evals.application.run_review_eval import SPLITS, RunReviewEval
 from herdr_kit.evals.domain.ab_compare import compare_ab, format_ab_summary
 from herdr_kit.evals.domain.judge import QUESTION_IDS
+from herdr_kit.evals.domain.live_review import DEFAULT_MAX_DIFF_CHARS
 from herdr_kit.evals.domain.review_case import CaseFormatError
 
 if TYPE_CHECKING:
@@ -33,7 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from herdr_kit.cli.orq_report import SubParsers
-    from herdr_kit.evals.application.ports import ExperimentTracker, Judge
+    from herdr_kit.evals.application.ports import ExperimentTracker, Judge, LiveReviewer
     from herdr_kit.evals.domain.review_case import ReviewCase, Verdict
     from herdr_kit.evals.domain.scoring import EvalReport
 
@@ -65,8 +71,39 @@ def add_eval_parser(commands: SubParsers) -> None:
     evals.add_argument(
         "--judge", choices=("opencode", "none"), default="none", help="default: none (labels only)"
     )
-    evals.add_argument("--model", help="the judge's model (default: the adapter's)")
-    evals.add_argument("--timeout", type=float, default=180.0, help="seconds per judge run")
+    evals.add_argument("--model", help="reviewer/judge model (default: the adapter's)")
+    evals.add_argument(
+        "--judge-model",
+        help="separate model for --live-judge (default: same as --model)",
+    )
+    evals.add_argument(
+        "--live-review",
+        action="store_true",
+        help="run the live reviewer on each diff and score findings against root causes",
+    )
+    evals.add_argument(
+        "--live-judge",
+        choices=("none", "opencode"),
+        default="none",
+        help="optional separate judge over live-review findings (default: none)",
+    )
+    evals.add_argument(
+        "--max-diff-chars",
+        type=int,
+        default=DEFAULT_MAX_DIFF_CHARS,
+        help=f"cap diff chars in --live-review (default: {DEFAULT_MAX_DIFF_CHARS})",
+    )
+    evals.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="seconds per model call (default: 300 in --live-review, 180 otherwise)",
+    )
+    evals.add_argument(
+        "--langsmith-dataset",
+        default=None,
+        help="optional LangSmith dataset name to log this evaluation experiment",
+    )
     evals.add_argument("--limit", type=int, help="only the first N cases of the split")
     evals.add_argument(
         "--skills-dir", default=str(Path.home() / ".agents/skills"), help="where SKILL.md lives"
@@ -150,9 +187,24 @@ def render_report(report: EvalReport) -> str:
         lines.append("judge: none (pass --judge opencode to grade the reviews)")
         return "\n".join(lines)
     mean = report.mean_duration_ms
+    rc = report.root_cause_metrics
     lines += [
         f"judge {report.judge} ({report.model}), {report.runs_per_case} run(s) per case:",
-        f"  runs answered        {report.judge_runs.text()}",
+        f"  runs answered        {report.judge_runs.text()} "
+        f"(errors={report.errored_cases}, timeouts={report.timed_out_cases})",
+    ]
+    if report.live_verdict_accuracy.of:
+        fp_txt = "n/d" if rc.fp_per_clean_pr is None else f"{rc.fp_per_clean_pr:.2f}"
+        lines += [
+            f"  live verdict acc     {report.live_verdict_accuracy.text()}",
+            f"  root-cause recall    {rc.recall.text()}",
+            f"  root-cause precision {rc.precision.text()}",
+            f"  FP / clean PR        {fp_txt} (clean PRs: {rc.clean_cases}, "
+            f"clean FP groups: {rc.clean_pr_fp_groups})",
+            f"  diagnosis correct    {rc.diagnosis_correct.text()}",
+            f"  suggested fix valid  {rc.suggested_fix_valid.text()}",
+        ]
+    lines += [
         *[f"  {q.id:<22} {report.question_pass(q.id).text()} pass" for q in report.questions],
         f"  judge vs label       {report.judge_vs_label.text()}  (judge passes the review iff "
         "the gate matched the label)",
@@ -172,10 +224,33 @@ def _fmt(value: float | None, *, money: bool = False) -> str:
     return f"USD {value:.4f}" if money else f"{int(value)}"
 
 
-def run_eval(
+def _stderr_progress(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def _effective_timeout(args: argparse.Namespace, *, live_review: bool) -> float:
+    raw = getattr(args, "timeout", None)
+    if isinstance(raw, int | float):
+        return float(raw)
+    return DEFAULT_REVIEW_TIMEOUT_SECONDS if live_review else 180.0
+
+
+def _reviewer(args: argparse.Namespace) -> LiveReviewer:
+    return OpenCodeLiveReviewer(
+        args.model or DEFAULT_MODEL,
+        timeout_seconds=_effective_timeout(args, live_review=True),
+        max_diff_chars=getattr(args, "max_diff_chars", DEFAULT_MAX_DIFF_CHARS),
+    )
+
+
+def run_eval(  # noqa: PLR0913
     args: argparse.Namespace,
     out: Callable[[str], None] = print,
     judge_factory: Callable[[argparse.Namespace], Judge | None] | None = None,
+    *,
+    reviewer: LiveReviewer | None = None,
+    tracker: ExperimentTracker | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> int:
     try:
         cases = JsonlCaseStore(Path(args.dataset)).load()
@@ -185,16 +260,50 @@ def run_eval(
     if args.runs < 1:
         print("herdr-orq: --runs must be at least 1", file=sys.stderr)
         return EXIT_USAGE
-    judge = (judge_factory or _judge)(args)
     chosen = [c for c in cases if args.split in {"all", c.split}][: args.limit]
-    runner = RunReviewEval(
-        judge,
-        runs=args.runs,
-        skills=skill_reader(Path(args.skills_dir).expanduser()),
-        progress=lambda line: print(line, file=sys.stderr),
-    )
-    report = runner.run(chosen, split=args.split)
+    skills = skill_reader(Path(args.skills_dir).expanduser())
+    if getattr(args, "live_review", False):
+        active_reviewer = reviewer if reviewer is not None else _reviewer(args)
+        opt_judge: Judge | None = None
+        if getattr(args, "live_judge", "none") == "opencode":
+            opt_judge = OpenCodeJudge(
+                getattr(args, "judge_model", None) or args.model or DEFAULT_MODEL,
+                timeout_seconds=_effective_timeout(args, live_review=False),
+            )
+        report = RunLiveReviewEval(
+            active_reviewer,
+            runs=args.runs,
+            skills=skills,
+            judge=opt_judge,
+            progress=_stderr_progress,
+        ).run(chosen, split=args.split)
+    else:
+        judge = (judge_factory or _judge)(args)
+        report = RunReviewEval(
+            judge,
+            runs=args.runs,
+            skills=skills,
+            progress=_stderr_progress,
+        ).run(chosen, split=args.split)
     document = report.to_document()
+    ls_dataset = getattr(args, "langsmith_dataset", None)
+    if ls_dataset:
+        active_tracker = tracker
+        if active_tracker is None:
+            from herdr_kit.adapters.langsmith_evals import (  # noqa: PLC0415
+                LangSmithExperimentTracker,
+            )
+
+            active_tracker = LangSmithExperimentTracker(os.environ if environ is None else environ)
+        summary = active_tracker.record_experiment(
+            dataset_name=ls_dataset,
+            experiment_prefix=f"{ls_dataset}-eval",
+            variant=str(Path(args.skills_dir).name or "baseline"),
+            report=report,
+            metadata={"live_review": bool(getattr(args, "live_review", False))},
+        )
+        if summary is not None:
+            document["langsmith_experiment"] = summary.to_document()
     if args.out:
         directory = Path(args.out)
         directory.mkdir(parents=True, exist_ok=True)
@@ -209,7 +318,10 @@ def run_eval(
 def _judge(args: argparse.Namespace) -> Judge | None:
     if args.judge == "none":
         return None
-    return OpenCodeJudge(args.model or DEFAULT_MODEL, timeout_seconds=args.timeout)
+    return OpenCodeJudge(
+        args.model or DEFAULT_MODEL,
+        timeout_seconds=_effective_timeout(args, live_review=False),
+    )
 
 
 def add_eval_ab_parser(commands: SubParsers) -> None:
@@ -237,8 +349,34 @@ def add_eval_ab_parser(commands: SubParsers) -> None:
         default="opencode",
         help="default: opencode",
     )
-    ab.add_argument("--model", help="the judge's model (default: the adapter's)")
-    ab.add_argument("--timeout", type=float, default=180.0, help="seconds per judge run")
+    ab.add_argument("--model", help="reviewer/judge model (default: the adapter's)")
+    ab.add_argument(
+        "--judge-model",
+        help="separate model for --live-judge (default: same as --model)",
+    )
+    ab.add_argument(
+        "--live-review",
+        action="store_true",
+        help="run a live reviewer with each skill variant on each diff and score findings",
+    )
+    ab.add_argument(
+        "--live-judge",
+        choices=("none", "opencode"),
+        default="none",
+        help="optional separate judge over live-review findings (default: none)",
+    )
+    ab.add_argument(
+        "--max-diff-chars",
+        type=int,
+        default=DEFAULT_MAX_DIFF_CHARS,
+        help=f"cap diff chars in --live-review (default: {DEFAULT_MAX_DIFF_CHARS})",
+    )
+    ab.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="seconds per model call (default: 300 in --live-review, 180 otherwise)",
+    )
     ab.add_argument("--limit", type=int, help="only the first N cases of the split")
     ab.add_argument(
         "--langsmith-dataset",
@@ -280,10 +418,53 @@ def _record_ab_experiments(  # noqa: PLR0913 (CLI wiring)
     return experiments
 
 
-def run_eval_ab(
+def _run_ab_pair(
+    args: argparse.Namespace,
+    chosen_cases: list[ReviewCase],
+    *,
+    judge: Judge | None,
+    reviewer: LiveReviewer | None,
+) -> tuple[EvalReport, EvalReport]:
+    base_skills = skill_reader(Path(args.skills_dir).expanduser())
+    cand_skills = skill_reader(Path(args.candidate_skills_dir).expanduser())
+    if getattr(args, "live_review", False):
+        active_reviewer = reviewer if reviewer is not None else _reviewer(args)
+        opt_judge: Judge | None = judge
+        if opt_judge is None and getattr(args, "live_judge", "none") == "opencode":
+            opt_judge = OpenCodeJudge(
+                getattr(args, "judge_model", None) or args.model or DEFAULT_MODEL,
+                timeout_seconds=_effective_timeout(args, live_review=False),
+            )
+        base = RunLiveReviewEval(
+            active_reviewer,
+            runs=args.runs,
+            skills=base_skills,
+            judge=opt_judge,
+            progress=_stderr_progress,
+        ).run(chosen_cases, split=args.split)
+        cand = RunLiveReviewEval(
+            active_reviewer,
+            runs=args.runs,
+            skills=cand_skills,
+            judge=opt_judge,
+            progress=_stderr_progress,
+        ).run(chosen_cases, split=args.split)
+        return base, cand
+    chosen_judge = judge if judge is not None else _judge(args)
+    base = RunReviewEval(chosen_judge, runs=args.runs, skills=base_skills).run(
+        chosen_cases, split=args.split
+    )
+    cand = RunReviewEval(chosen_judge, runs=args.runs, skills=cand_skills).run(
+        chosen_cases, split=args.split
+    )
+    return base, cand
+
+
+def run_eval_ab(  # noqa: PLR0913
     args: argparse.Namespace,
     *,
     judge: Judge | None = None,
+    reviewer: LiveReviewer | None = None,
     tracker: ExperimentTracker | None = None,
     environ: Mapping[str, str] | None = None,
     out: Callable[[str], None] = print,
@@ -305,18 +486,10 @@ def run_eval_ab(
         print("herdr-orq: no matching review cases in dataset", file=sys.stderr)
         return EXIT_USAGE
 
-    chosen_judge = judge if judge is not None else _judge(args)
     chosen_cases = [c for c in cases if args.split in {"all", c.split}][: args.limit]
-    baseline_report = RunReviewEval(
-        chosen_judge,
-        runs=args.runs,
-        skills=skill_reader(Path(args.skills_dir).expanduser()),
-    ).run(chosen_cases, split=args.split)
-    candidate_report = RunReviewEval(
-        chosen_judge,
-        runs=args.runs,
-        skills=skill_reader(Path(args.candidate_skills_dir).expanduser()),
-    ).run(chosen_cases, split=args.split)
+    baseline_report, candidate_report = _run_ab_pair(
+        args, chosen_cases, judge=judge, reviewer=reviewer
+    )
 
     comparison = compare_ab(
         baseline_report,

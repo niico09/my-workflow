@@ -145,7 +145,12 @@ class ABComparison:
 
 
 def _matches_label(result: CaseResult | None) -> bool | None:
-    if result is None or result.majority_passed is None:
+    if result is None:
+        return None
+    live = result.majority_live_verdict
+    if live is not None:
+        return live == result.case.label.verdict
+    if result.majority_passed is None:
         return None
     return result.majority_passed == result.case.recorded_matches_label
 
@@ -153,11 +158,8 @@ def _matches_label(result: CaseResult | None) -> bool | None:
 def _judge_vs_label_ratio(results: list[CaseResult]) -> Ratio:
     from herdr_kit.evals.domain.scoring import Ratio  # noqa: PLC0415
 
-    judged = [r for r in results if r.runs]
-    return Ratio(
-        sum(r.majority_passed == r.case.recorded_matches_label for r in judged),
-        len(judged),
-    )
+    scored = [ok for r in results if (ok := _matches_label(r)) is not None]
+    return Ratio(sum(scored), len(scored))
 
 
 def compare_ab(
@@ -232,9 +234,17 @@ def format_ab_summary(comparison: ABComparison) -> str:
     lines = [
         f"A/B review eval: {comparison.baseline_label} vs {comparison.candidate_label} "
         f"({len(comparison.case_deltas)} cases)",
-        f"  judge vs label : {comparison.baseline.judge_vs_label.text()} -> "
-        f"{comparison.candidate.judge_vs_label.text()} "
-        f"({_fmt_delta(comparison.judge_vs_label_delta)})",
+        (
+            f"  live verdict   : {comparison.baseline.live_verdict_accuracy.text()} -> "
+            f"{comparison.candidate.live_verdict_accuracy.text()}"
+            if (
+                comparison.baseline.live_verdict_accuracy.of
+                or comparison.candidate.live_verdict_accuracy.of
+            )
+            else f"  judge vs label : {comparison.baseline.judge_vs_label.text()} -> "
+            f"{comparison.candidate.judge_vs_label.text()} "
+            f"({_fmt_delta(comparison.judge_vs_label_delta)})"
+        ),
         f"  case outcomes  : +{comparison.improved} improved, -{comparison.regressed} regressed, "
         f"={comparison.unchanged} unchanged",
     ]
@@ -246,6 +256,13 @@ def format_ab_summary(comparison: ABComparison) -> str:
         or base_rc.diagnosis_correct.of
         or base_rc.suggested_fix_valid.of
     )
+    if comparison.baseline.errored_cases or comparison.candidate.errored_cases:
+        lines.append(
+            f"  errors/timeout : base={comparison.baseline.errored_cases} "
+            f"(timeouts={comparison.baseline.timed_out_cases}), "
+            f"cand={comparison.candidate.errored_cases} "
+            f"(timeouts={comparison.candidate.timed_out_cases})"
+        )
     if has_rc:
         lines += [
             f"  root-cause rec : {base_rc.recall.text()} -> {cand_rc.recall.text()} "
@@ -256,18 +273,16 @@ def format_ab_summary(comparison: ABComparison) -> str:
             f"{_fmt_fp(cand_rc.fp_per_clean_pr)} "
             f"(clean PRs: {base_rc.clean_cases})",
         ]
-        if base_rc.diagnosis_correct.of or cand_rc.diagnosis_correct.of:
-            lines.append(
-                f"  diagnosis ok   : {base_rc.diagnosis_correct.text()} -> "
-                f"{cand_rc.diagnosis_correct.text()} "
-                f"({_fmt_delta(comparison.diagnosis_correct_delta)})"
-            )
-        if base_rc.suggested_fix_valid.of or cand_rc.suggested_fix_valid.of:
-            lines.append(
-                f"  fix valid      : {base_rc.suggested_fix_valid.text()} -> "
-                f"{cand_rc.suggested_fix_valid.text()} "
-                f"({_fmt_delta(comparison.suggested_fix_valid_delta)})"
-            )
+        lines.append(
+            f"  diagnosis ok   : {base_rc.diagnosis_correct.text()} -> "
+            f"{cand_rc.diagnosis_correct.text()} "
+            f"({_fmt_delta(comparison.diagnosis_correct_delta)})"
+        )
+        lines.append(
+            f"  fix valid      : {base_rc.suggested_fix_valid.text()} -> "
+            f"{cand_rc.suggested_fix_valid.text()} "
+            f"({_fmt_delta(comparison.suggested_fix_valid_delta)})"
+        )
     if len(comparison.by_split) > 1:
         lines.append("  by split:")
         for split_name, summary in comparison.by_split.items():

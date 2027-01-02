@@ -28,7 +28,8 @@ type SuggestionKind = Literal["lint", "types", "import-contract", "regression-te
 
 DEFAULT_MIN_COUNT = 2
 
-type RegistryStatus = Literal["promoted", "dismissed"]
+type RegistryStatus = Literal["promoted", "dismissed", "rejected"]
+DEFAULT_MIN_ROUNDS = 1
 
 # Findings the flow itself writes (precheck failures, the tests guard, the spec and
 # scope checks): they are already deterministic checks, so mining them only adds noise.
@@ -230,6 +231,7 @@ class DrainPattern:
     sample: str
     suggestion: PatternSuggestion
     repo: str = ""
+    rounds: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         masked = mask_secrets(self.sample)
@@ -250,6 +252,7 @@ class DrainPattern:
             "key": self.key,
             "count": self.count,
             "flows": list(self.flows),
+            "rounds": list(self.rounds),
             "severities": list(self.severities),
             "sample": mask_secrets(self.sample),
             "suggestion": self.suggestion.to_document(),
@@ -265,15 +268,31 @@ class DrainPatternsReport:
     patterns: tuple[DrainPattern, ...]
     ignored_noise: int = 0
     hidden_resolved: int = 0
+    rejected: tuple[tuple[str, RegistryEntry], ...] = ()
 
     def to_document(self) -> dict[str, object]:
-        return {
+        doc: dict[str, object] = {
             "total_findings": self.total_findings,
             "min_count": self.min_count,
             "ignored_noise": self.ignored_noise,
             "hidden_resolved": self.hidden_resolved,
             "patterns": [pattern.to_document() for pattern in self.patterns],
         }
+        if self.rejected:
+            doc["rejected"] = [
+                {
+                    "id": pattern_id,
+                    "target": entry.target,
+                    "reasons": list(entry.rejection_reasons),
+                    **(
+                        {"evidence": entry.evidence.to_document()}
+                        if entry.evidence is not None
+                        else {}
+                    ),
+                }
+                for pattern_id, entry in self.rejected
+            ]
+        return doc
 
 
 @dataclass(slots=True)
@@ -282,6 +301,7 @@ class _Group:
     category: str
     key: str
     flows: set[str] = field(default_factory=set[str])
+    rounds: set[str] = field(default_factory=set[str])
     severities: set[str] = field(default_factory=set[str])
     count: int = 0
     sample: str = ""
@@ -324,7 +344,9 @@ def mine_drain_patterns(
         if group.count == 0:
             group.sample = _sample(text)
         group.count += 1
-        group.flows.add(mask_secrets(finding.flow))
+        masked_flow = mask_secrets(finding.flow)
+        group.flows.add(masked_flow)
+        group.rounds.add(f"{masked_flow}:{mask_secrets(finding.round_name)}")
         group.severities.add(_severity_of(finding.severity))
     patterns = [
         DrainPattern(
@@ -336,6 +358,7 @@ def mine_drain_patterns(
             severities=tuple(sorted(group.severities)),
             sample=mask_secrets(group.sample),
             suggestion=_suggestion(group.category),
+            rounds=tuple(sorted(group.rounds)),
         )
         for group in groups.values()
         if group.count >= min_count
@@ -350,11 +373,137 @@ def mine_drain_patterns(
 
 
 @dataclass(frozen=True, slots=True)
+class EvidenceCheck:
+    """Executable proof that a promoted check catches the bug and passes on fixed code."""
+
+    command: str
+    failed_without_fix: bool
+    passed_with_fix: bool
+    deterministic: bool = True
+    baseline_false_positives: int = 0
+    exit_code_without_fix: int | None = None
+    exit_code_with_fix: int | None = None
+
+    def to_document(self) -> dict[str, object]:
+        doc: dict[str, object] = {
+            "command": mask_secrets(self.command),
+            "deterministic": self.deterministic,
+            "failed_without_fix": self.failed_without_fix,
+            "passed_with_fix": self.passed_with_fix,
+            "baseline_false_positives": self.baseline_false_positives,
+        }
+        if self.exit_code_without_fix is not None:
+            doc["exit_code_without_fix"] = self.exit_code_without_fix
+        if self.exit_code_with_fix is not None:
+            doc["exit_code_with_fix"] = self.exit_code_with_fix
+        return doc
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionCriteria:
+    """Explicit admission gate for turning a repeated drain finding into code."""
+
+    min_occurrences: int = DEFAULT_MIN_COUNT
+    min_rounds: int = DEFAULT_MIN_ROUNDS
+    require_deterministic: bool = True
+    max_baseline_false_positives: int = 0
+    require_executable_evidence: bool = True
+
+
+DEFAULT_ADMISSION_CRITERIA = AdmissionCriteria()
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionDecision:
+    """Whether a pattern is admitted to become a rule/check in code, with reasons."""
+
+    admitted: bool
+    reasons: tuple[str, ...] = ()
+
+    def to_document(self) -> dict[str, object]:
+        return {"admitted": self.admitted, "reasons": list(self.reasons)}
+
+
+def parse_evidence(raw: object) -> EvidenceCheck | None:
+    """Parse an EvidenceCheck from a decoded JSON mapping, or None if invalid."""
+    if not isinstance(raw, dict):
+        return None
+    data = cast("dict[str, object]", raw)
+    cmd = data.get("command")
+    failed = data.get("failed_without_fix")
+    passed = data.get("passed_with_fix")
+    if not isinstance(cmd, str) or not isinstance(failed, bool) or not isinstance(passed, bool):
+        return None
+    det = data.get("deterministic", True)
+    if not isinstance(det, bool):
+        return None
+    fp = data.get("baseline_false_positives", 0)
+    if isinstance(fp, bool) or not isinstance(fp, int) or fp < 0:
+        return None
+    ec_without = data.get("exit_code_without_fix")
+    ec_with = data.get("exit_code_with_fix")
+    return EvidenceCheck(
+        command=mask_secrets(cmd.strip()),
+        failed_without_fix=failed,
+        passed_with_fix=passed,
+        deterministic=det,
+        baseline_false_positives=fp,
+        exit_code_without_fix=(
+            ec_without if isinstance(ec_without, int) and not isinstance(ec_without, bool) else None
+        ),
+        exit_code_with_fix=(
+            ec_with if isinstance(ec_with, int) and not isinstance(ec_with, bool) else None
+        ),
+    )
+
+
+def evaluate_admission(
+    evidence: EvidenceCheck | None,
+    *,
+    criteria: AdmissionCriteria = DEFAULT_ADMISSION_CRITERIA,
+    pattern: DrainPattern | None = None,
+) -> AdmissionDecision:
+    """Evaluate whether a drain pattern satisfies the executable-evidence admission gate."""
+    reasons: list[str] = []
+    if pattern is not None:
+        if pattern.count < criteria.min_occurrences:
+            reasons.append(
+                f"occurrences ({pattern.count}) below minimum ({criteria.min_occurrences})"
+            )
+        distinct_rounds = len(pattern.rounds) if pattern.rounds else len(pattern.flows)
+        if distinct_rounds < criteria.min_rounds:
+            reasons.append(
+                f"distinct rounds/flows ({distinct_rounds}) below minimum ({criteria.min_rounds})"
+            )
+    if criteria.require_executable_evidence:
+        if evidence is None or not evidence.command.strip():
+            reasons.append(
+                "missing executable evidence check (provide --evidence-cmd with "
+                "--without-fix-dir/--with-fix-dir or --evidence-json)"
+            )
+        else:
+            if criteria.require_deterministic and not evidence.deterministic:
+                reasons.append("evidence check is not deterministic")
+            if not evidence.failed_without_fix:
+                reasons.append("evidence check did not fail on code without the fix")
+            if not evidence.passed_with_fix:
+                reasons.append("evidence check did not pass on code with the fix")
+            if evidence.baseline_false_positives > criteria.max_baseline_false_positives:
+                reasons.append(
+                    f"baseline false positives ({evidence.baseline_false_positives}) "
+                    f"exceed limit ({criteria.max_baseline_false_positives})"
+                )
+    return AdmissionDecision(admitted=not reasons, reasons=tuple(reasons))
+
+
+@dataclass(frozen=True, slots=True)
 class RegistryEntry:
-    """A pattern marked promoted (with the rule or test it became) or dismissed."""
+    """A pattern marked promoted (with executable evidence), dismissed, or rejected."""
 
     status: RegistryStatus
     target: str | None = None
+    evidence: EvidenceCheck | None = None
+    rejection_reasons: tuple[str, ...] = ()
 
 
 type Registry = dict[str, RegistryEntry]
@@ -379,30 +528,63 @@ def parse_registry(text: str) -> Registry:
         status = entry.get("status")
         target = entry.get("target")
         kept_target = target if isinstance(target, str) else None
+        evidence = parse_evidence(entry.get("evidence"))
+        raw_reasons = entry.get("rejection_reasons")
+        reasons = (
+            tuple(r for r in cast("list[object]", raw_reasons) if isinstance(r, str))
+            if isinstance(raw_reasons, list)
+            else ()
+        )
         if status == "promoted":
-            registry[pattern_id] = RegistryEntry(status="promoted", target=kept_target)
+            registry[pattern_id] = RegistryEntry(
+                status="promoted", target=kept_target, evidence=evidence
+            )
         elif status == "dismissed":
             registry[pattern_id] = RegistryEntry(status="dismissed", target=kept_target)
+        elif status == "rejected":
+            registry[pattern_id] = RegistryEntry(
+                status="rejected",
+                target=kept_target,
+                evidence=evidence,
+                rejection_reasons=reasons,
+            )
     return registry
 
 
 def render_registry(registry: Registry) -> str:
     """The registry document, sorted by pattern id."""
-    patterns = {
-        pattern_id: {"status": entry.status, **({"target": entry.target} if entry.target else {})}
-        for pattern_id, entry in sorted(registry.items())
-    }
+    patterns: dict[str, dict[str, object]] = {}
+    for pattern_id, entry in sorted(registry.items()):
+        row: dict[str, object] = {"status": entry.status}
+        if entry.target:
+            row["target"] = entry.target
+        if entry.evidence is not None:
+            row["evidence"] = entry.evidence.to_document()
+        if entry.rejection_reasons:
+            row["rejection_reasons"] = list(entry.rejection_reasons)
+        patterns[pattern_id] = row
     return json.dumps({"version": 1, "patterns": patterns}, indent=1, ensure_ascii=False) + "\n"
 
 
 def hide_resolved(
     report: DrainPatternsReport, registry: Registry, *, include_resolved: bool = False
 ) -> DrainPatternsReport:
-    """Drop patterns the registry marks promoted or dismissed, unless asked to keep them."""
+    """Drop promoted/dismissed patterns unless asked to keep them; attach rejected entries."""
+    rejected = tuple(
+        (pid, entry) for pid, entry in sorted(registry.items()) if entry.status == "rejected"
+    )
     if include_resolved:
-        return report
-    kept = tuple(pattern for pattern in report.patterns if pattern.pattern_id not in registry)
-    return replace(report, patterns=kept, hidden_resolved=len(report.patterns) - len(kept))
+        return replace(report, rejected=rejected)
+    resolved_ids = {
+        pid for pid, entry in registry.items() if entry.status in {"promoted", "dismissed"}
+    }
+    kept = tuple(pattern for pattern in report.patterns if pattern.pattern_id not in resolved_ids)
+    return replace(
+        report,
+        patterns=kept,
+        hidden_resolved=len(report.patterns) - len(kept),
+        rejected=rejected,
+    )
 
 
 def _finding_sort_key(finding: ArchivedFinding) -> tuple[str, str, str, str]:

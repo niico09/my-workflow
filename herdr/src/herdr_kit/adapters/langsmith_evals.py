@@ -102,8 +102,18 @@ def _redact_case_reference(case: ReviewCase, secrets: frozenset[str]) -> dict[st
     }
 
 
-def _result_output(result: CaseResult) -> dict[str, object]:
+def _result_output(result: CaseResult, secrets: frozenset[str] = frozenset()) -> dict[str, object]:
     rc = score_case_root_causes(result)
+    live_findings: list[str] = []
+    for run in result.runs:
+        for item in run.findings:
+            clean_item = redact(item, secrets) if secrets else item
+            if clean_item not in live_findings:
+                live_findings.append(clean_item)
+    errored = bool(result.errors) and not result.runs
+    timed_out = errored and any(
+        "timed out" in e.lower() or "timeout" in e.lower() for e in result.errors
+    )
     return {
         "case_id": result.case.id,
         "majority_passed": result.majority_passed,
@@ -120,6 +130,10 @@ def _result_output(result: CaseResult) -> dict[str, object]:
         "is_clean_pr": rc.is_clean_pr,
         "diagnosis_correct": rc.diagnosis_correct,
         "suggested_fix_valid": rc.suggested_fix_valid,
+        "live_verdict": result.majority_live_verdict,
+        "live_findings": live_findings,
+        "errored": errored,
+        "timed_out": timed_out,
     }
 
 
@@ -194,6 +208,21 @@ def _eval_diagnosis_correct(
     if not isinstance(val, bool):
         return {"key": "diagnosis_correct", "score": None}
     return {"key": "diagnosis_correct", "score": 1.0 if val else 0.0}
+
+
+def _eval_live_verdict_accuracy(
+    inputs: dict[str, object],
+    outputs: dict[str, object],
+    reference_outputs: dict[str, object],
+) -> dict[str, object]:
+    _ = inputs
+    if outputs.get("errored") is True:
+        return {"key": "live_verdict_accuracy", "score": None}
+    live = outputs.get("live_verdict")
+    expected = reference_outputs.get("expected_verdict")
+    if live is None or expected is None:
+        return {"key": "live_verdict_accuracy", "score": None}
+    return {"key": "live_verdict_accuracy", "score": 1.0 if live == expected else 0.0}
 
 
 def _eval_suggested_fix_valid(
@@ -280,7 +309,7 @@ class LangSmithExperimentTracker:
                 dataset_name=dataset_name,
             )
 
-        by_id = {res.case.id: _result_output(res) for res in report.results}
+        by_id = {res.case.id: _result_output(res, secrets) for res in report.results}
 
         def target(inputs: dict[str, object]) -> dict[str, object]:
             case_id = str(inputs.get("case_id", ""))
@@ -299,12 +328,17 @@ class LangSmithExperimentTracker:
             "fp_per_clean_pr": rc_metrics.fp_per_clean_pr,
             "diagnosis_correct": rc_metrics.diagnosis_correct.rate,
             "suggested_fix_valid": rc_metrics.suggested_fix_valid.rate,
+            "live_verdict_accuracy": report.live_verdict_accuracy.rate,
+            "errored_cases": report.errored_cases,
+            "timed_out_cases": report.timed_out_cases,
             **(dict(metadata) if metadata else {}),
         }
         evaluators: list[Callable[..., object]] = [_eval_judge_passed, _eval_agreed_with_label]
         has_rc_dataset = any(
             res.case.root_causes or "clean-pr" in res.case.tags for res in report.results
         )
+        if report.live_verdict_accuracy.of:
+            evaluators.append(_eval_live_verdict_accuracy)
         if has_rc_dataset:
             evaluators.extend(
                 [_eval_root_cause_recall, _eval_root_cause_precision, _eval_clean_pr_fp]

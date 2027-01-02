@@ -102,14 +102,34 @@ def test_promoted_and_dismissed_patterns_stop_resurfacing(
     assert main([*base, "--json"]) == EXIT_OK
     [pattern] = json.loads(capsys.readouterr().out)["patterns"]
 
-    promote = [*base, "--promote", pattern["id"], "--target", "ruff rule ACME001"]
+    evidence_file = tmp_path / "evidence.json"
+    evidence_file.write_text(
+        json.dumps(
+            {
+                "command": "ruff check --select ACME001",
+                "deterministic": True,
+                "failed_without_fix": True,
+                "passed_with_fix": True,
+                "baseline_false_positives": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    promote = [
+        *base,
+        "--promote",
+        pattern["id"],
+        "--target",
+        "ruff rule ACME001",
+        "--evidence-json",
+        str(evidence_file),
+    ]
     assert main(promote) == EXIT_OK
     assert "promoted -> ruff rule ACME001" in capsys.readouterr().out
     stored = json.loads(registry.read_text(encoding="utf-8"))
-    assert stored["patterns"][pattern["id"]] == {
-        "status": "promoted",
-        "target": "ruff rule ACME001",
-    }
+    assert stored["patterns"][pattern["id"]]["status"] == "promoted"
+    assert stored["patterns"][pattern["id"]]["target"] == "ruff rule ACME001"
+    assert stored["patterns"][pattern["id"]]["evidence"]["failed_without_fix"] is True
 
     assert main([*base, "--json"]) == EXIT_OK
     hidden = json.loads(capsys.readouterr().out)

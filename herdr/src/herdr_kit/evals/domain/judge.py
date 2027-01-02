@@ -74,6 +74,8 @@ class JudgeVerdict:
     suggested_fix_valid: bool | None = None
     """Optional separate grade: whether the suggested fix is valid (separate from diagnosis)."""
     findings: tuple[str, ...] = ()
+    live_verdict: Verdict | None = None
+    """Verdict emitted directly by a live reviewer run (separate from recorded gate verdict)."""
     """Optional findings emitted in this run; falls back to recorded findings when empty."""
 
     @property
